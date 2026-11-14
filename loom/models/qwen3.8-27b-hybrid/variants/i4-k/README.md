@@ -76,7 +76,7 @@ therefore fails before a speed screen or model accuracy comparison is meaningful
 The native registration failure is `no parameter found in index with key
 'resident_half0'`. The existing binding is in `program/resident_ffn.loom:8060`,
 where it requires `view<3439329280xi8>`. Its full-K accumulation loop begins at
-line 1012; the GPU column-scale merge is in `program/llm.loom:78107` and the first
+line 1011; the GPU column-scale merge is in `program/llm.loom:78107` and the first
 column-scale parameter binding is at line 81086. Merely renaming the new packed
 buffers to those old keys would allow incorrect geometry and arithmetic.
 

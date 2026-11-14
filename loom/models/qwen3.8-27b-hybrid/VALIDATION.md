@@ -55,6 +55,9 @@ The server counted 12,972 prompt tokens. Full decode rates were
 `[554.380543, 695.269976, 694.843076]` tok/s. Repeated prefill uses the configured
 prefix cache. Prefill throughput includes the complete nonstreaming four-token
 response; TTFT is measured separately on the short decode prompt.
+TTFT trials were `[0.180256, 0.176048, 0.175108]` seconds before the runtime
+change and `[3.236063, 0.185765, 0.184262]` afterward. The second run's first
+request is a substantial latency outlier that the median does not capture.
 
 ## Format and compiler evidence
 
