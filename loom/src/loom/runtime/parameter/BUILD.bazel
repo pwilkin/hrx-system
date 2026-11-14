@@ -112,12 +112,32 @@ loom_cc_library(
     srcs = ["i8_panel.c"],
     hdrs = ["i8_panel.h"],
     deps = [
+        ":i4_k_panel",
         "//loom/src/loom/runtime/program:sources",
         "//loom/src/loom/util:digest",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal",
         "//runtime/src/iree/io:file_handle",
         "//runtime/src/iree/io:parameter_index",
+    ],
+)
+
+loom_cc_library(
+    name = "i4_k_panel",
+    srcs = ["i4_k_panel.c"],
+    hdrs = ["i4_k_panel.h"],
+    deps = ["//runtime/src/iree/base"],
+)
+
+loom_cc_test(
+    name = "i4_k_panel_test",
+    srcs = ["i4_k_panel_test.cc"],
+    deps = [
+        ":i4_k_panel",
+        ":i8_panel",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
     ],
 )
 

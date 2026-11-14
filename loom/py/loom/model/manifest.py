@@ -232,7 +232,7 @@ def _origin(value: Any, roots: dict, path: str, *, group: bool = False) -> None:
 
 
 def _transform(value: Any, path: str) -> dict:
-    if isinstance(value, dict) and value.get("kind") == "i8-panel":
+    if isinstance(value, dict) and value.get("kind") in ("i8-panel", "i4-k-panel"):
         _object(
             value,
             path,
@@ -247,14 +247,16 @@ def _transform(value: Any, path: str) -> dict:
             ),
         )
         if type(value["version"]) is not int or value["version"] != 1:
-            _fail(path, "supported i8-panel transform version: 1")
-        if value["layout"] != "v2" or value["output"] not in (
-            "resident-halves",
-            "colscale",
-        ):
+            _fail(path, "supported native panel transform version: 1")
+        i4 = value["kind"] == "i4-k-panel"
+        layout = "n128-k256-v1" if i4 else "v2"
+        outputs = (
+            ("packed-tensors", "tensor-map") if i4 else ("resident-halves", "colscale")
+        )
+        if value["layout"] != layout or value["output"] not in outputs:
             _fail(
                 path,
-                "i8-panel requires layout v2 and resident-halves or colscale output",
+                f"{value['kind']} requires layout {layout} and {' or '.join(outputs)} output",
             )
         _path(value["source"], path + ".source")
         _path(value["cache"], path + ".cache", directory=True)
@@ -264,7 +266,7 @@ def _transform(value: Any, path: str) -> dict:
         _fail(
             path + ".kind",
             f"unsupported transform {value.get('kind')!r}; loom-fetch acquires "
-            "'safetensors' and the native runtime loader derives 'i8-panel'",
+            "'safetensors' and the native runtime loader derives 'i8-panel' or 'i4-k-panel'",
         )
     _object(value, path, ("kind", "version"), ("alignment", "tensors"))
     if type(value["version"]) is not int or value["version"] != 1:
@@ -318,11 +320,10 @@ def _file(
         _origin(record["origin"], roots, path + ".origin")
     if "transform" in record:
         record["transform"] = _transform(record["transform"], path + ".transform")
-        formats = (
-            ("raw", "safetensors")
-            if record["transform"]["kind"] == "i8-panel"
-            else ("safetensors",)
-        )
+        formats = {
+            "i8-panel": ("raw", "safetensors"),
+            "i4-k-panel": ("raw",),
+        }.get(record["transform"]["kind"], ("safetensors",))
         if record.get("format") not in formats:
             _fail(
                 path + ".format",
@@ -659,12 +660,11 @@ class ModelCard:
                                 f"{scope_path}.files[{index}]",
                                 parameter=True,
                             )
-                            if (
-                                doc["schema_version"] != 2
-                                and file.get("transform", {}).get("kind") == "i8-panel"
-                            ):
+                            if doc["schema_version"] != 2 and file.get(
+                                "transform", {}
+                            ).get("kind") in ("i8-panel", "i4-k-panel"):
                                 _fail(
-                                    scope_path, "i8-panel requires model-card version 2"
+                                    scope_path, f"{file['transform']['kind']} requires model-card version 2"
                                 )
                     for identity, tokenizer in _mapping(
                         variant_service.get("tokenizers", {}),

@@ -453,4 +453,41 @@ TEST_F(CardTest, RetainsLoaderTransformAndRejectsUnknownRecipes) {
   }
 }
 
+TEST_F(CardTest, I4KPanelRequiresItsOwnLayoutKernelAndOutputs) {
+  const std::string file =
+      R"json({"path":"cache/key/panels_gu.i4k","format":"raw","transform":{"kind":"i4-k-panel","version":1,"source":"parameter/model.gguf","layout":"n128-k256-v1","cache":"cache","output":"packed-tensors","kernel_version":"resident-q4-k-affine-k32-v1"}})json";
+  auto make = [&](const std::string& f) {
+    std::string json =
+        Replace("\"schema_version\": 1", "\"schema_version\": 2");
+    const std::string old = "\"weight/a.safetensors\"";
+    json.replace(json.find(old), old.size(), f);
+    return json;
+  };
+  IREE_ASSERT_OK(Parse(make(file)));
+  auto* parameter = loom_model_selection_parameter(
+      loom_model_card_selection(card_), IREE_SV("model"));
+  ASSERT_NE(parameter, nullptr);
+  EXPECT_EQ(parameter->files.values[0].transform.output,
+            LOOM_MODEL_TRANSFORM_I4_K_TENSORS);
+  std::string map = file;
+  map.replace(map.find("packed-tensors"), 14, "tensor-map");
+  IREE_ASSERT_OK(Parse(make(map)));
+  parameter = loom_model_selection_parameter(loom_model_card_selection(card_),
+                                             IREE_SV("model"));
+  EXPECT_EQ(parameter->files.values[0].transform.output,
+            LOOM_MODEL_TRANSFORM_I4_K_MAP);
+  for (const auto& change :
+       {std::pair<std::string, std::string>{"n128-k256-v1", "v2"},
+        {"\"version\":1", "\"version\":2"},
+        {"parameter/model.gguf", "../model.gguf"},
+        {"packed-tensors", "resident-halves"},
+        {"resident-q4-k-affine-k32-v1",
+         "resident-full-k-i8-i32-bf16-column-scale-v1"},
+        {"\"raw\"", "\"gguf\""}}) {
+    std::string bad = file;
+    bad.replace(bad.find(change.first), change.first.size(), change.second);
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Parse(make(bad)));
+  }
+}
+
 }  // namespace

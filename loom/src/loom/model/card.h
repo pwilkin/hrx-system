@@ -17,9 +17,11 @@ typedef enum loom_model_transform_output_e {
   LOOM_MODEL_TRANSFORM_NONE = 0,
   LOOM_MODEL_TRANSFORM_I8_RESIDENT_HALVES,
   LOOM_MODEL_TRANSFORM_I8_COLSCALE,
+  LOOM_MODEL_TRANSFORM_I4_K_TENSORS,
+  LOOM_MODEL_TRANSFORM_I4_K_MAP,
 } loom_model_transform_output_t;
 
-// Validated i8-panel v1, layout v2, resident-full-k column-scale recipe.
+// Validated native panel recipe; output also identifies its format and layout.
 typedef struct loom_model_transform_t {
   iree_string_view_t source;
   iree_string_view_t cache;

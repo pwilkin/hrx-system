@@ -14,7 +14,7 @@
 extern "C" {
 #endif
 
-// One cold catalog's verified pair; indexed files independently retain storage.
+// Shared i8/i4-k cold cache; indexed files independently retain storage.
 typedef struct loom_runtime_i8_panel_cache_t loom_runtime_i8_panel_cache_t;
 
 // Derives or verifies a content-keyed raw pair, then indexes the selected

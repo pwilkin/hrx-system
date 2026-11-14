@@ -13,6 +13,7 @@
 
 #include "iree/base/internal/math.h"
 #include "iree/io/file_handle.h"
+#include "loom/runtime/parameter/i4_k_panel.h"
 #include "loom/util/digest.h"
 
 static uint32_t panel_block_size(uint32_t type) { return type == 8 ? 32 : 256; }
@@ -150,7 +151,16 @@ iree_status_t loom_runtime_i8_panel_pack(const float* values, uint32_t n,
 #define PANEL_BYTES (UINT64_C(64) * 2 * PANEL_N * PANEL_K)
 #define SCALE_BYTES (UINT64_C(64) * 2 * PANEL_N * 4)
 
+typedef struct panel_recipe_t {
+  bool i4;
+  const char* names[2];
+  uint64_t sizes[2];
+  uint32_t types[128];
+  uint64_t offsets[129];
+} panel_recipe_t;
+
 struct loom_runtime_i8_panel_cache_t {
+  panel_recipe_t recipe;
   iree_allocator_t allocator;
   iree_string_view_t source;
   iree_string_view_t cache;
@@ -169,14 +179,14 @@ typedef struct panel_cursor_t {
 
 static iree_status_t panel_io(const char* operation, const char* path) {
   return iree_make_status(iree_status_code_from_errno(errno),
-                          "i8-panel %s '%s': %s", operation, path,
+                          "derived-panel %s '%s': %s", operation, path,
                           strerror(errno));
 }
 static iree_status_t panel_take(panel_cursor_t* c, uint64_t n,
                                 const uint8_t** out) {
   if (n > c->size - c->at) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "truncated i8-panel GGUF metadata");
+                            "truncated derived-panel GGUF metadata");
   }
   *out = c->data + c->at;
   c->at += n;
@@ -211,7 +221,7 @@ static iree_status_t panel_skip(panel_cursor_t* c, uint32_t type) {
     IREE_RETURN_IF_ERROR(panel_uint(c, 8, &count));
     if (element >= 13 || element == 9 || count > c->size - c->at) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                              "invalid i8-panel GGUF array");
+                              "invalid derived-panel GGUF array");
     }
     for (uint64_t i = 0; i < count; ++i) {
       IREE_RETURN_IF_ERROR(panel_skip(c, (uint32_t)element));
@@ -220,7 +230,7 @@ static iree_status_t panel_skip(panel_cursor_t* c, uint32_t type) {
   }
   if (type >= 13) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "invalid i8-panel GGUF metadata type");
+                            "invalid derived-panel GGUF metadata type");
   }
   const uint8_t* p;
   return panel_take(c, sizes[type], &p);
@@ -235,13 +245,13 @@ static iree_status_t panel_inspect(const uint8_t* data, uint64_t size,
   IREE_RETURN_IF_ERROR(panel_uint(&c, 4, &version));
   if (magic != 0x46554747 || (version != 2 && version != 3)) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "i8-panel requires GGUF v2/v3");
+                            "derived-panel requires GGUF v2/v3");
   }
   IREE_RETURN_IF_ERROR(panel_uint(&c, 8, &count));
   IREE_RETURN_IF_ERROR(panel_uint(&c, 8, &kv));
   if (count > size / 24 || kv > size / 12) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "invalid i8-panel GGUF counts");
+                            "invalid derived-panel GGUF counts");
   }
   uint64_t alignment = 32;
   for (uint64_t i = 0; i < kv; ++i) {
@@ -266,7 +276,7 @@ static iree_status_t panel_inspect(const uint8_t* data, uint64_t size,
     IREE_RETURN_IF_ERROR(panel_uint(&c, 4, &rank));
     if (!rank || rank > 4) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                              "invalid i8-panel GGUF tensor rank");
+                              "invalid derived-panel GGUF tensor rank");
     }
     for (uint64_t j = 0; j < rank; ++j) {
       IREE_RETURN_IF_ERROR(panel_uint(&c, 8, &dims[j]));
@@ -284,7 +294,7 @@ static iree_status_t panel_inspect(const uint8_t* data, uint64_t size,
           dims[1] != 17408 || !panel_block_bytes((uint32_t)type)) {
         return iree_make_status(
             IREE_STATUS_INVALID_ARGUMENT,
-            "unsupported i8-panel geometry/encoding for %s: rank %" PRIu64
+            "unsupported derived-panel geometry/encoding for %s: rank %" PRIu64
             " K %" PRIu64 " N %" PRIu64 " type %" PRIu64
             " (requires K5120 N17408 Q4_K/Q5_K/Q6_K/Q8_0)",
             name, rank, dims[0], dims[1], type);
@@ -306,7 +316,7 @@ static iree_status_t panel_inspect(const uint8_t* data, uint64_t size,
         length > size - start - p->offset) {
       return iree_make_status(
           IREE_STATUS_INVALID_ARGUMENT,
-          "i8-panel requires 64 complete gate/up tensor pairs");
+          "derived-panel requires 64 complete gate/up tensor pairs");
     }
     p->offset += start;
   }
@@ -335,8 +345,21 @@ static void panel_digest(const void* data, size_t size, char hex[65]) {
   loom_sha256_compute(iree_make_const_byte_span(data, size), &hash);
   panel_hex(&hash, hex);
 }
-static void panel_key(const char* source, const char* qmap, char key[65]) {
+static void panel_key(const char* source, const char* qmap, bool i4,
+                      char key[65]) {
   char material[18000];
+  if (i4) {
+    int n = snprintf(
+        material, sizeof(material),
+        "{\"columns\":10496,\"gguf_sha256\":\"%s\",\"k\":5120,"
+        "\"kernel_version\":\"resident-q4-k-affine-k32-v1\",\"layers\":64,"
+        "\"layout_version\":\"n128-k256-metadata16-nfrag-kfrag-k8-n8-v1\","
+        "\"quant_type_map\":%s,\"recipe_version\":\"q4-k-byte-preserving-mixed-"
+        "v1\"}",
+        source, qmap);
+    panel_digest(material, n, key);
+    return;
+  }
   int at =
       snprintf(material, sizeof(material),
                "{\"columns\":10496,\"gguf_sha256\":\"%s\",\"k\":5120,\"kernel_"
@@ -452,7 +475,7 @@ static iree_status_t panel_atomic_record(const char* path, const char* text,
   if (snprintf(stage, sizeof(stage), "%s.partial-XXXXXX", path) >=
       (int)sizeof(stage)) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                            "i8-panel record path too long");
+                            "derived-panel record path too long");
   }
   int fd = mkstemp(stage);
   if (fd < 0) {
@@ -504,7 +527,7 @@ static iree_status_t panel_source_hash(const char* source, const char* root,
       snprintf(lock_path, sizeof(lock_path), "%s/identity-%s.lock", root,
                name) >= (int)sizeof(lock_path)) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                            "i8-panel identity path too long");
+                            "derived-panel identity path too long");
   }
   int lock = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0664);
   if (lock < 0) {
@@ -538,7 +561,7 @@ static iree_status_t panel_source_hash(const char* source, const char* root,
           !panel_same_stat(before, &after) ||
           !panel_same_stat(before, &named)) {
         status = iree_make_status(IREE_STATUS_DATA_LOSS,
-                                  "i8-panel GGUF changed during hashing");
+                                  "derived-panel GGUF changed during hashing");
       } else {
         panel_source_record(&current, qmap_digest, expected);
         status = panel_atomic_record(path, expected, root);
@@ -563,9 +586,9 @@ static iree_status_t panel_payload(const char* path, uint64_t length,
   if (fstat(fd, &before)) {
     status = panel_io("stat payload", path);
   } else if (!S_ISREG(before.st_mode) || (uint64_t)before.st_size != length) {
-    status =
-        iree_make_status(IREE_STATUS_DATA_LOSS,
-                         "i8-panel cache payload has wrong size: %s", path);
+    status = iree_make_status(IREE_STATUS_DATA_LOSS,
+                              "derived-panel cache payload has wrong size: %s",
+                              path);
   } else {
     *current = panel_identity(&before);
     if (!verify && saved && panel_identity_equal(saved, current)) {
@@ -581,7 +604,7 @@ static iree_status_t panel_payload(const char* path, uint64_t length,
         if (fstat(fd, &after) || !panel_same_stat(&before, &after)) {
           status = iree_make_status(
               IREE_STATUS_DATA_LOSS,
-              "i8-panel payload changed during hashing: %s", path);
+              "derived-panel payload changed during hashing: %s", path);
         }
       }
     }
@@ -589,23 +612,25 @@ static iree_status_t panel_payload(const char* path, uint64_t length,
   close(fd);
   return status;
 }
-static const char* const panel_names[] = {"panels_gu.i8", "colscale_gu.f32"};
-static void panel_receipt(const char* key, const panel_identity_t ids[2],
-                          char out[2048]) {
-  snprintf(
-      out, 2048,
-      "{\"version\":2,\"cache_key\":\"%s\",\"panels_gu.i8\":" PANEL_ID_PRINT
-      ",\"colscale_gu.f32\":" PANEL_ID_PRINT ",\"complete\":true}\n",
-      key, PANEL_ID_ARGS(&ids[0]), PANEL_ID_ARGS(&ids[1]));
+static void panel_receipt(const panel_recipe_t* recipe, const char* key,
+                          const panel_identity_t ids[2], char out[2048]) {
+  snprintf(out, 2048,
+           "{\"version\":2,\"cache_key\":\"%s\",\"%s\":" PANEL_ID_PRINT
+           ",\"%s\":" PANEL_ID_PRINT ",\"complete\":true}\n",
+           key, recipe->names[0], PANEL_ID_ARGS(&ids[0]), recipe->names[1],
+           PANEL_ID_ARGS(&ids[1]));
 }
 static iree_status_t panel_derive(const uint8_t* data,
                                   const panel_tensor_t tensors[128],
                                   const char* directory, const char* key,
+                                  const panel_recipe_t* recipe,
                                   iree_allocator_t allocator) {
   FILE* files[2] = {NULL, NULL};
   char path[4096];
   panel_identity_t ids[2] = {0};
   float* values = NULL;
+  bool roundtrip = recipe->i4 && getenv("LOOM_I4_VERIFY") &&
+                   !strcmp(getenv("LOOM_I4_VERIFY"), "1");
   int8_t* packed = NULL;
   iree_status_t status = iree_allocator_malloc(
       allocator, 128 * PANEL_K * sizeof(float), (void**)&values);
@@ -613,7 +638,7 @@ static iree_status_t panel_derive(const uint8_t* data,
     status = iree_allocator_malloc(allocator, 128 * PANEL_K, (void**)&packed);
   }
   for (unsigned i = 0; i < 2 && iree_status_is_ok(status); ++i) {
-    snprintf(path, sizeof(path), "%s/%s", directory, panel_names[i]);
+    snprintf(path, sizeof(path), "%s/%s", directory, recipe->names[i]);
     files[i] = fopen(path, "wbx");
     if (!files[i]) {
       status = panel_io("create", path);
@@ -630,26 +655,69 @@ static iree_status_t panel_derive(const uint8_t* data,
       uint64_t length = UINT64_C(128) * PANEL_K / block * stride;
       const uint8_t* raw =
           data + tensors[t].offset + (uint64_t)n * PANEL_K / block * stride;
-      status = loom_runtime_i8_panel_decode(
-          type, iree_make_const_byte_span(raw, length), 128 * PANEL_K / block,
-          values);
+      const void* payload = packed;
+      size_t payload_size = 128 * PANEL_K;
       float scales[128];
-      if (iree_status_is_ok(status)) {
-        status =
-            loom_runtime_i8_panel_pack(values, 128, PANEL_K, packed, scales);
+      if (recipe->i4) {
+        payload_size = length;
+        if (type == 12) {
+          status = loom_runtime_i4_k_panel_pack(
+              iree_make_const_byte_span(raw, length), 128, PANEL_K,
+              iree_make_byte_span(packed, length));
+          if (iree_status_is_ok(status) && roundtrip) {
+            status = loom_runtime_i4_k_panel_unpack(
+                iree_make_const_byte_span(packed, length), 128, PANEL_K,
+                iree_make_byte_span(values, length));
+            if (iree_status_is_ok(status) && memcmp(raw, values, length)) {
+              status = iree_make_status(
+                  IREE_STATUS_DATA_LOSS,
+                  "i4-k-panel inverse mismatch at tensor %u row %u", t, n);
+            }
+          }
+        } else {
+          payload = raw;
+        }
+      } else {
+        status = loom_runtime_i8_panel_decode(
+            type, iree_make_const_byte_span(raw, length), 128 * PANEL_K / block,
+            values);
+        if (iree_status_is_ok(status)) {
+          status =
+              loom_runtime_i8_panel_pack(values, 128, PANEL_K, packed, scales);
+        }
       }
       if (iree_status_is_ok(status)) {
-        status = panel_write(files[0], packed, 128 * PANEL_K, directory);
-      }
-      if (iree_status_is_ok(status)) {
-        status = panel_write(files[1], scales, sizeof(scales), directory);
+        status = panel_write(files[0], payload, payload_size, directory);
       }
       if (iree_status_is_ok(status)) {
         loom_sha256_update(&states[0],
-                           iree_make_const_byte_span(packed, 128 * PANEL_K));
+                           iree_make_const_byte_span(payload, payload_size));
+      }
+      if (iree_status_is_ok(status) && !recipe->i4) {
+        status = panel_write(files[1], scales, sizeof(scales), directory);
         loom_sha256_update(&states[1],
                            iree_make_const_byte_span(scales, sizeof(scales)));
       }
+    }
+  }
+  if (iree_status_is_ok(status) && recipe->i4) {
+    uint8_t map[4096];
+    for (unsigned t = 0; t < 128; ++t) {
+      uint64_t words[] = {recipe->types[t], recipe->offsets[t],
+                          recipe->offsets[t + 1] - recipe->offsets[t],
+                          (uint64_t)PANEL_N * PANEL_K};
+      for (unsigned w = 0; w < 4; ++w) {
+        for (unsigned b = 0; b < 8; ++b) {
+          map[t * 32 + w * 8 + b] = words[w] >> (8 * b);
+        }
+      }
+    }
+    status = panel_write(files[1], map, sizeof(map), directory);
+    loom_sha256_update(&states[1], iree_make_const_byte_span(map, sizeof(map)));
+    if (roundtrip) {
+      fprintf(stderr,
+              "i4-k-panel all Q4_K tiles inverse-verified; other types "
+              "byte-preserved\n");
     }
   }
   for (unsigned i = 0; i < 2; ++i) {
@@ -667,7 +735,7 @@ static iree_status_t panel_derive(const uint8_t* data,
   }
   if (iree_status_is_ok(status)) {
     for (unsigned i = 0; i < 2 && iree_status_is_ok(status); ++i) {
-      snprintf(path, sizeof(path), "%s/%s", directory, panel_names[i]);
+      snprintf(path, sizeof(path), "%s/%s", directory, recipe->names[i]);
       struct stat st;
       if (stat(path, &st)) {
         status = panel_io("stat derived payload", path);
@@ -680,7 +748,7 @@ static iree_status_t panel_derive(const uint8_t* data,
   }
   if (iree_status_is_ok(status)) {
     char receipt[2048];
-    panel_receipt(key, ids, receipt);
+    panel_receipt(recipe, key, ids, receipt);
     snprintf(path, sizeof(path), "%s/cache.json", directory);
     FILE* f = fopen(path, "wx");
     if (!f) {
@@ -701,29 +769,31 @@ static iree_status_t panel_derive(const uint8_t* data,
   return status;
 }
 static iree_status_t panel_validate(const char* directory, const char* key,
-                                    bool verify, unsigned* hashes) {
+                                    const panel_recipe_t* recipe, bool verify,
+                                    unsigned* hashes) {
   char path[4096], actual[2048], expected[2048], stored_key[65] = {0};
   panel_identity_t saved[2] = {0}, current[2] = {0};
   static const char kReceipt[] = "/cache.json";
   size_t directory_length = strlen(directory);
   if (directory_length + sizeof(kReceipt) > sizeof(path)) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "i8-panel cache directory path is too long");
+                            "derived-panel cache directory path is too long");
   }
   memcpy(path, directory, directory_length);
   memcpy(path + directory_length, kReceipt, sizeof(kReceipt));
   if (!panel_read_record(path, actual)) {
     return iree_make_status(IREE_STATUS_DATA_LOSS,
-                            "i8-panel unreadable cache receipt: %s", path);
+                            "derived-panel unreadable cache receipt: %s", path);
   }
   bool legacy = false;
+  char names[2][64] = {{0}};
   if (sscanf(actual,
-             "{\"version\":2,\"cache_key\":\"%64[0-9a-f]\",\"panels_gu."
-             "i8\":" PANEL_ID_FORMAT ",\"colscale_gu.f32\":" PANEL_ID_FORMAT
+             "{\"version\":2,\"cache_key\":\"%64[0-9a-f]\",\"%63[^\"]"
+             "\":" PANEL_ID_FORMAT ",\"%63[^\"]\":" PANEL_ID_FORMAT
              ",\"complete\":true}\n",
-             stored_key, PANEL_ID_SCAN(&saved[0]),
-             PANEL_ID_SCAN(&saved[1])) == 13) {
-    panel_receipt(stored_key, saved, expected);
+             stored_key, names[0], PANEL_ID_SCAN(&saved[0]), names[1],
+             PANEL_ID_SCAN(&saved[1])) == 15) {
+    panel_receipt(recipe, stored_key, saved, expected);
   } else {
     legacy = true;
     if (sscanf(
@@ -732,32 +802,35 @@ static iree_status_t panel_validate(const char* directory, const char* key,
             "\"colscale_gu.f32\":\"%64[0-9a-f]\",\"complete\":true}\n",
             stored_key, saved[0].sha256, saved[1].sha256) != 3) {
       return iree_make_status(IREE_STATUS_DATA_LOSS,
-                              "i8-panel invalid cache receipt: %s", path);
+                              "derived-panel invalid cache receipt: %s", path);
     }
     snprintf(expected, sizeof(expected),
              "{\"cache_key\":\"%s\",\"panels_gu.i8\":\"%s\",\"colscale_gu."
              "f32\":\"%s\",\"complete\":true}\n",
              stored_key, saved[0].sha256, saved[1].sha256);
   }
-  if (strcmp(actual, expected) || strcmp(key, stored_key) ||
-      strlen(saved[0].sha256) != 64 || strlen(saved[1].sha256) != 64) {
+  if ((legacy && recipe->i4) || strcmp(actual, expected) ||
+      strcmp(key, stored_key) || strlen(saved[0].sha256) != 64 ||
+      strlen(saved[1].sha256) != 64) {
     return iree_make_status(IREE_STATUS_DATA_LOSS,
-                            "i8-panel cache receipt/key mismatch: %s", path);
+                            "derived-panel cache receipt/key mismatch: %s",
+                            path);
   }
   bool changed = legacy;
   for (unsigned i = 0; i < 2; ++i) {
-    snprintf(path, sizeof(path), "%s/%s", directory, panel_names[i]);
-    IREE_RETURN_IF_ERROR(panel_payload(path, i ? SCALE_BYTES : PANEL_BYTES,
+    snprintf(path, sizeof(path), "%s/%s", directory, recipe->names[i]);
+    IREE_RETURN_IF_ERROR(panel_payload(path, recipe->sizes[i],
                                        legacy ? NULL : &saved[i], verify,
                                        &current[i], hashes));
     if (strcmp(saved[i].sha256, current[i].sha256)) {
       return iree_make_status(IREE_STATUS_DATA_LOSS,
-                              "i8-panel cache payload hash mismatch: %s", path);
+                              "derived-panel cache payload hash mismatch: %s",
+                              path);
     }
     changed |= !panel_identity_equal(&saved[i], &current[i]);
   }
   if (changed) {
-    panel_receipt(key, current, expected);
+    panel_receipt(recipe, key, current, expected);
     snprintf(path, sizeof(path), "%s/cache.json", directory);
     IREE_RETURN_IF_ERROR(panel_atomic_record(path, expected, directory));
   }
@@ -784,6 +857,14 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
   struct stat before = {0}, after;
   char key[65], directory[4096], path[4096], stage[4096] = {0};
   panel_tensor_t tensors[128] = {0};
+  panel_recipe_t selected = {0};
+  panel_recipe_t* recipe = &selected;
+  recipe->i4 = file->transform.output == LOOM_MODEL_TRANSFORM_I4_K_TENSORS ||
+               file->transform.output == LOOM_MODEL_TRANSFORM_I4_K_MAP;
+  recipe->names[0] = recipe->i4 ? "panels_gu.i4k" : "panels_gu.i8";
+  recipe->names[1] = recipe->i4 ? "tensor_map.u64" : "colscale_gu.f32";
+  recipe->sizes[0] = PANEL_BYTES;
+  recipe->sizes[1] = recipe->i4 ? 4096 : SCALE_BYTES;
   if (iree_status_is_ok(status)) {
     fd = open(source, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -793,7 +874,7 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
   if (iree_status_is_ok(status) &&
       (fstat(fd, &before) || before.st_size < 24)) {
     status = iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                              "i8-panel requires a complete GGUF source");
+                              "derived-panel requires a complete GGUF source");
   }
   if (iree_status_is_ok(status)) {
     data = mmap(NULL, before.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -803,6 +884,16 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
   }
   if (iree_status_is_ok(status)) {
     status = panel_inspect(data, before.st_size, tensors);
+    if (iree_status_is_ok(status) && recipe->i4) {
+      for (unsigned t = 0; t < 128; ++t) {
+        recipe->types[t] = tensors[t].type;
+        recipe->offsets[t + 1] =
+            recipe->offsets[t] + (uint64_t)PANEL_N * PANEL_K /
+                                     panel_block_size(tensors[t].type) *
+                                     panel_block_bytes(tensors[t].type);
+      }
+      recipe->sizes[0] = recipe->offsets[128];
+    }
   }
   if (iree_status_is_ok(status)) {
     status = panel_mkdirs(root);
@@ -814,22 +905,25 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
     status = panel_source_hash(source, root, data, fd, &before, qmap_digest,
                                verify, source_hash, &source_hashes);
     if (iree_status_is_ok(status)) {
-      panel_key(source_hash, qmap, key);
+      panel_key(source_hash, qmap, recipe->i4, key);
     }
   }
   if (iree_status_is_ok(status)) {
     unsigned output =
-        file->transform.output == LOOM_MODEL_TRANSFORM_I8_COLSCALE ? 1 : 0;
+        (file->transform.output == LOOM_MODEL_TRANSFORM_I8_COLSCALE ||
+         file->transform.output == LOOM_MODEL_TRANSFORM_I4_K_MAP)
+            ? 1
+            : 0;
     char* declared = NULL;
     status = loom_runtime_path_resolve(sources->base_directory, file->path,
                                        allocator, &declared);
     if (iree_status_is_ok(status)) {
       int n = snprintf(path, sizeof(path), "%s/%s/%s", root, key,
-                       panel_names[output]);
+                       recipe->names[output]);
       if (n >= (int)sizeof(path) || strcmp(path, declared)) {
-        status =
-            iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                             "i8-panel path must match content key: %s", path);
+        status = iree_make_status(
+            IREE_STATUS_INVALID_ARGUMENT,
+            "derived-panel path must match content key: %s", path);
       }
     }
     iree_allocator_free(allocator, declared);
@@ -843,7 +937,7 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
         snprintf(path, sizeof(path), "%s/%s.lock", root, key) >=
             (int)sizeof(path)) {
       status = iree_make_status(IREE_STATUS_OUT_OF_RANGE,
-                                "i8-panel cache path too long");
+                                "derived-panel cache path too long");
     }
   }
   if (iree_status_is_ok(status)) {
@@ -855,9 +949,9 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
   if (iree_status_is_ok(status)) {
     struct stat st;
     if (!stat(directory, &st)) {
-      status = panel_validate(directory, key, verify, &payload_hashes);
+      status = panel_validate(directory, key, recipe, verify, &payload_hashes);
       if (iree_status_is_ok(status)) {
-        fprintf(stderr, "i8-panel reused %s\n", directory);
+        fprintf(stderr, "derived-panel reused %s\n", directory);
       }
     } else if (errno != ENOENT) {
       status = panel_io("stat", directory);
@@ -868,13 +962,24 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
         stage[0] = 0;
       }
       if (iree_status_is_ok(status)) {
-        fprintf(stderr, "i8-panel deriving %s\n", directory);
-        status = panel_derive(data, tensors, stage, key, allocator);
+        fprintf(stderr, "derived-panel deriving %s\n", directory);
+        struct timespec derive_started, derive_finished;
+        clock_gettime(CLOCK_MONOTONIC, &derive_started);
+        status = panel_derive(data, tensors, stage, key, recipe, allocator);
+        clock_gettime(CLOCK_MONOTONIC, &derive_finished);
+        fprintf(stderr,
+                "%s derivation_seconds=%.6f payload_bytes=%" PRIu64 "\n",
+                recipe->i4 ? "i4-k-panel" : "i8-panel",
+                (double)(derive_finished.tv_sec - derive_started.tv_sec) +
+                    (double)(derive_finished.tv_nsec - derive_started.tv_nsec) /
+                        1e9,
+                recipe->sizes[0]);
       }
       if (iree_status_is_ok(status) &&
           (fstat(fd, &after) || !panel_same_stat(&before, &after))) {
-        status = iree_make_status(IREE_STATUS_DATA_LOSS,
-                                  "i8-panel GGUF changed during derivation");
+        status =
+            iree_make_status(IREE_STATUS_DATA_LOSS,
+                             "derived-panel GGUF changed during derivation");
       }
       if (iree_status_is_ok(status)) {
         if (rename(stage, directory)) {
@@ -885,7 +990,7 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
         }
       }
       if (iree_status_is_ok(status)) {
-        fprintf(stderr, "i8-panel derived %s\n", directory);
+        fprintf(stderr, "derived-panel derived %s\n", directory);
       }
     }
   }
@@ -893,12 +998,14 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
   if (iree_status_is_ok(status) && (fstat(fd, &after) || stat(source, &named) ||
                                     !panel_same_stat(&before, &after) ||
                                     !panel_same_stat(&before, &named))) {
-    status = iree_make_status(IREE_STATUS_DATA_LOSS,
-                              "i8-panel GGUF changed during cache validation");
+    status =
+        iree_make_status(IREE_STATUS_DATA_LOSS,
+                         "derived-panel GGUF changed during cache validation");
   }
   clock_gettime(CLOCK_MONOTONIC, &finished);
   fprintf(stderr,
-          "i8-panel validation_seconds=%.6f source_hashes=%u payload_hashes=%u "
+          "derived-panel validation_seconds=%.6f source_hashes=%u "
+          "payload_hashes=%u "
           "verify=%u\n",
           (double)(finished.tv_sec - started.tv_sec) +
               (double)(finished.tv_nsec - started.tv_nsec) / 1e9,
@@ -908,6 +1015,7 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
     status = iree_allocator_malloc(allocator, sizeof(*cache), (void**)&cache);
   }
   if (cache) {
+    cache->recipe = selected;
     cache->allocator = allocator;
     cache->source = file->transform.source;
     cache->cache = file->transform.cache;
@@ -919,7 +1027,7 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
       }
     }
     for (unsigned i = 0; i < 2 && iree_status_is_ok(status); ++i) {
-      snprintf(path, sizeof(path), "%s/%s", directory, panel_names[i]);
+      snprintf(path, sizeof(path), "%s/%s", directory, recipe->names[i]);
       status = iree_io_file_handle_open(
           IREE_IO_FILE_MODE_READ | IREE_IO_FILE_MODE_SHARE_READ |
               IREE_IO_FILE_MODE_ASYNC,
@@ -929,7 +1037,7 @@ static iree_status_t panel_open(const loom_runtime_sources_t* sources,
   if (stage[0]) {
     for (unsigned i = 0; i < 3; ++i) {
       snprintf(path, sizeof(path), "%s/%s", stage,
-               i < 2 ? panel_names[i] : "cache.json");
+               i < 2 ? recipe->names[i] : "cache.json");
       unlink(path);
     }
     rmdir(stage);
@@ -969,8 +1077,11 @@ iree_status_t loom_runtime_i8_panel_append(
     const loom_runtime_sources_t* sources, const loom_model_file_t* file,
     iree_allocator_t allocator, loom_runtime_i8_panel_cache_t** cache,
     iree_io_parameter_index_t* index) {
+  bool i4 = file->transform.output == LOOM_MODEL_TRANSFORM_I4_K_TENSORS ||
+            file->transform.output == LOOM_MODEL_TRANSFORM_I4_K_MAP;
   if (*cache &&
-      (!iree_string_view_equal((*cache)->source, file->transform.source) ||
+      ((*cache)->recipe.i4 != i4 ||
+       !iree_string_view_equal((*cache)->source, file->transform.source) ||
        !iree_string_view_equal((*cache)->cache, file->transform.cache))) {
     loom_runtime_i8_panel_cache_free(*cache);
     *cache = NULL;
@@ -978,11 +1089,15 @@ iree_status_t loom_runtime_i8_panel_append(
   if (!*cache) {
     IREE_RETURN_IF_ERROR(panel_open(sources, file, allocator, cache));
   }
+  const panel_recipe_t* recipe = &(*cache)->recipe;
   unsigned output =
-      file->transform.output == LOOM_MODEL_TRANSFORM_I8_COLSCALE ? 1 : 0;
+      (file->transform.output == LOOM_MODEL_TRANSFORM_I8_COLSCALE ||
+       file->transform.output == LOOM_MODEL_TRANSFORM_I4_K_MAP)
+          ? 1
+          : 0;
   char expected[4096];
   snprintf(expected, sizeof(expected), "%s/%s", (*cache)->directory,
-           panel_names[output]);
+           recipe->names[output]);
   char* declared = NULL;
   IREE_RETURN_IF_ERROR(loom_runtime_path_resolve(
       sources->base_directory, file->path, allocator, &declared));
@@ -990,8 +1105,28 @@ iree_status_t loom_runtime_i8_panel_append(
   iree_allocator_free(allocator, declared);
   if (!matches) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "i8-panel path must match content key: %s",
+                            "derived-panel path must match content key: %s",
                             expected);
+  }
+  if (i4) {
+    for (unsigned t = 0; t < (output ? 1u : 128u); ++t) {
+      char name[64];
+      if (output) {
+        snprintf(name, sizeof(name), "tensor_map");
+      } else {
+        snprintf(name, sizeof(name), "blk.%u.ffn_%s.k_panel", t / 2,
+                 t % 2 ? "up" : "gate");
+      }
+      iree_io_parameter_index_entry_t entry = {
+          .key = iree_make_cstring_view(name),
+          .length = output ? recipe->sizes[1]
+                           : recipe->offsets[t + 1] - recipe->offsets[t],
+          .type = IREE_IO_PARAMETER_INDEX_ENTRY_STORAGE_TYPE_FILE,
+          .storage.file = {.handle = (*cache)->handles[output],
+                           .offset = output ? 0 : recipe->offsets[t]}};
+      IREE_RETURN_IF_ERROR(iree_io_parameter_index_add(index, &entry));
+    }
+    return iree_ok_status();
   }
   unsigned count = output ? 128 : 2;
   uint64_t length = output ? PANEL_N * 4 : PANEL_BYTES / 2;
@@ -1020,6 +1155,6 @@ iree_status_t loom_runtime_i8_panel_append(
     iree_allocator_t allocator, loom_runtime_i8_panel_cache_t** cache,
     iree_io_parameter_index_t* index) {
   return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
-                          "i8-panel cache requires POSIX file locking");
+                          "derived-panel cache requires POSIX file locking");
 }
 #endif

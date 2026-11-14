@@ -8,7 +8,7 @@ RESULTS ?= $(CURDIR)/.local/results
 export TMPDIR := $(CURDIR)/.local/tmp
 MANAGE = $(PYTHON) tools/manage.py --install "$(INSTALL)" --binary "$(BIN)" --url "$(URL)"
 
-.PHONY: verify build install fetch rekey derive serve start stop status bench eval
+.PHONY: verify build install fetch rekey derive derive-i4 probe-i4 serve start stop status bench eval
 verify:
 	sha256sum -c SHA256SUMS
 build:
@@ -19,6 +19,11 @@ rekey:
 	$(MANAGE) rekey
 derive:
 	$(MANAGE) derive
+derive-i4:
+	$(PYTHON) tools/derive_i4.py --source-install "$(INSTALL)" --binary "$(BIN)" --url "$(URL)" $(ARGS)
+probe-i4:
+	mkdir -p "$(RESULTS)" "$(TMPDIR)"
+	$(CURDIR)/.local/bin/loom-compile variants/i4-k/resident_codes.loom --format=xdna --output="$(RESULTS)/resident-codes.xdna" --compile-report=details --compile-report-output="$(RESULTS)/resident-codes.json"
 serve:
 	$(MANAGE) serve
 start:

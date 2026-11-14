@@ -1,0 +1,44 @@
+// Compilation probe for unpack plus MMA; not a Q4_K affine FFN implementation.
+aie2p.target<configuration> @configuration {device_profile = "amd.xdna.strix_halo.17f0_11"}
+aie2p.target<core> @core
+
+low.func.def public retain target<amd.xdna.aie2p.configuration>(@configuration) abi(array_program) @resident_codes_probe() asm {
+  %columns = constant 1 : reg<aie2p.config.scalar : i64>
+  entry %columns, @initialize, @invoke
+  return
+}
+
+low.func.def target<amd.xdna.aie2p.configuration>(@configuration) @initialize() asm {
+  %column = constant 0 : reg<aie2p.config.scalar : i64>
+  %row = constant 3 : reg<aie2p.config.scalar : i64>
+  program.load %column, %row, @code_fragment
+  return
+}
+
+low.func.def target<amd.xdna.aie2p.configuration>(@configuration) @invoke() asm {
+  return
+}
+
+low.func.def target<amd.xdna.aie2p.core>(@core) abi(object_function) @code_fragment() asm {
+  %scratch = storage {byte_alignment = 64, byte_length = 512} : low.storage<private>
+  %base = storage_address %scratch : low.storage<private> -> reg<aie2p.ep>
+  %a = vlda.512.i8x64 %base, 0
+  set.unpack-size 0
+  %b = vldb.unpack.u4.to.u8x64 %base, 64
+  %c0 = vlda.acc %base, 128
+  %c1 = vlda.acc %base, 192
+  %c2 = vlda.acc %base, 256
+  %c3 = vlda.acc %base, 320
+  %acc = concat(%c0, %c1, %c2, %c3) : (reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>, reg<aie2p.mbms>) -> reg<aie2p.mbms x4>
+  %mode = mova.i32 776
+  %result = mma.s8s8.m8n8k8 %acc, %a, %b, %mode
+  %r0 = slice %result[0] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  %r1 = slice %result[1] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  %r2 = slice %result[2] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  %r3 = slice %result[3] : reg<aie2p.mbms x4> -> reg<aie2p.mbms>
+  vst.acc %r0, %base, 128
+  vst.acc %r1, %base, 192
+  vst.acc %r2, %base, 256
+  vst.acc %r3, %base, 320
+  return
+}

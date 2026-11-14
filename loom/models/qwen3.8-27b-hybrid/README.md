@@ -133,3 +133,7 @@ an exact-match battery, its implementation accepts the expected number anywhere
 in the answer, and some supplied expected answers are inconsistent with their
 questions. Its result is the historical 24-item score, not a general accuracy
 qualification. No reference answers or scoring rules were silently changed.
+
+The lossless K-panel implementation, validation recipe, and remaining consumer
+work are documented in [variants/i4-k/README.md](variants/i4-k/README.md).
+See [VALIDATION.md](VALIDATION.md) for the measured durable-base runs.

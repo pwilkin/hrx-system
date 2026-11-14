@@ -284,10 +284,11 @@ static iree_status_t loom_model_file(loom_model_card_t* card,
       iree_string_view_t kind;
       IREE_RETURN_IF_ERROR(
           loom_model_string_field(&transform, "kind", true, &kind));
-      if (iree_string_view_equal(kind, IREE_SV("i8-panel"))) {
+      bool i4 = iree_string_view_equal(kind, IREE_SV("i4-k-panel"));
+      if (i4 || iree_string_view_equal(kind, IREE_SV("i8-panel"))) {
         if (card->selection.schema_version != 2) {
           return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                                  "i8-panel requires model-card version 2");
+                                  "native panels require model-card version 2");
         }
         IREE_RETURN_IF_ERROR(loom_model_check_fields(
             &transform,
@@ -303,23 +304,34 @@ static iree_status_t loom_model_file(loom_model_card_t* card,
         IREE_RETURN_IF_ERROR(
             loom_model_string_field(&transform, "output", true, &output));
         if (!iree_string_view_equal(version, IREE_SV("1")) ||
-            !iree_string_view_equal(layout, IREE_SV("v2")) ||
+            !iree_string_view_equal(
+                layout, i4 ? IREE_SV("n128-k256-v1") : IREE_SV("v2")) ||
             !iree_string_view_equal(
                 kernel,
-                IREE_SV("resident-full-k-i8-i32-bf16-column-scale-v1")) ||
+                i4 ? IREE_SV("resident-q4-k-affine-k32-v1")
+                   : IREE_SV("resident-full-k-i8-i32-bf16-column-scale-v1")) ||
             !iree_string_view_equal(out_file->format, IREE_SV("raw"))) {
           return iree_make_status(
               IREE_STATUS_INVALID_ARGUMENT,
-              "i8-panel requires version 1, layout v2, "
-              "resident-full-k-i8-i32-bf16-column-scale-v1 and raw storage");
+              i4 ? "i4-k-panel requires version 1, layout n128-k256-v1, "
+                   "resident-q4-k-affine-k32-v1 and raw storage"
+                 : "i8-panel requires version 1, layout v2, "
+                   "resident-full-k-i8-i32-bf16-column-scale-v1 and raw "
+                   "storage");
         }
-        if (iree_string_view_equal(output, IREE_SV("resident-halves"))) {
+        if (i4 && iree_string_view_equal(output, IREE_SV("packed-tensors"))) {
+          out_file->transform.output = LOOM_MODEL_TRANSFORM_I4_K_TENSORS;
+        } else if (i4 &&
+                   iree_string_view_equal(output, IREE_SV("tensor-map"))) {
+          out_file->transform.output = LOOM_MODEL_TRANSFORM_I4_K_MAP;
+        } else if (!i4 &&
+                   iree_string_view_equal(output, IREE_SV("resident-halves"))) {
           out_file->transform.output = LOOM_MODEL_TRANSFORM_I8_RESIDENT_HALVES;
-        } else if (iree_string_view_equal(output, IREE_SV("colscale"))) {
+        } else if (!i4 && iree_string_view_equal(output, IREE_SV("colscale"))) {
           out_file->transform.output = LOOM_MODEL_TRANSFORM_I8_COLSCALE;
         } else {
           return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                                  "unsupported i8-panel output");
+                                  "unsupported native panel output");
         }
         IREE_RETURN_IF_ERROR(loom_model_string_field(
             &transform, "source", true, &out_file->transform.source));

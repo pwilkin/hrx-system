@@ -1440,6 +1440,49 @@ def _derived_publication(tmp_path, document=None):
     return card
 
 
+def test_i4_k_panel_fetch_keeps_native_derivation_deferred(tmp_path):
+    document = _derived_card()
+    parameters = document["variants"]["v"]["services"]["text"]["parameters"]
+    for slot, output, name in (
+        ("resident", "packed-tensors", "panels_gu.i4k"),
+        ("npu", "tensor-map", "tensor_map.u64"),
+    ):
+        parameters[slot]["files"] = [
+            _panel(
+                output,
+                name,
+                kind="i4-k-panel",
+                layout="n128-k256-v1",
+                kernel_version="resident-q4-k-affine-k32-v1",
+            )
+        ]
+    for storage in ("gguf", "safetensors"):
+        invalid = copy.deepcopy(document)
+        invalid["variants"]["v"]["services"]["text"]["parameters"]["resident"][
+            "files"
+        ][0]["format"] = storage
+        with pytest.raises(ManifestError, match="explicit format raw"):
+            ModelCard.parse(json.dumps(invalid))
+    card = _derived_publication(tmp_path, document)
+    cache = ContentCache(tmp_path / "cache")
+    source = cache.read_document(str(card), offline=True)
+    plan = plan_lock(source, ModelCard.parse(source.text), cache, offline=True)
+    update_lock(plan, cache)
+    records = _derived_records(
+        json.loads((card.parent / "model.json.lock").read_text())
+    )
+    assert set(records) == {"panels_gu.i4k", "tensor_map.u64"}
+    assert (
+        records["panels_gu.i4k"]["derived"]["recipe_version"]
+        == "q4-k-byte-preserving-mixed-v1"
+    )
+    plan = plan_fetch(source, ModelCard.parse(source.text).select(), cache)
+    destination = tmp_path / "installed"
+    install(plan, cache, destination)
+    assert not (destination / "parameter/cache").exists()
+    assert (destination / "parameter/model.gguf").read_bytes() == b"gguf source"
+
+
 def _update_publication_lock(card, cache):
     document = cache.read_document(str(card), offline=True)
     plan = plan_lock(document, ModelCard.parse(document.text), cache, offline=True)

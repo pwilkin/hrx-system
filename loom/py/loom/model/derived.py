@@ -33,8 +33,13 @@ class Recipe:
 
 
 # (kind, version, layout, kernel_version) -> recipe implemented by
-# loom/src/loom/serve/runtime/parameter/i8_panel.c. Keep both in step.
+# loom/src/loom/runtime/parameter/i8_panel.c. Keep both in step.
 _RECIPES = {
+    ("i4-k-panel", 1, "n128-k256-v1", "resident-q4-k-affine-k32-v1"): Recipe(
+        layout_version="n128-k256-metadata16-nfrag-kfrag-k8-n8-v1",
+        recipe_version="q4-k-byte-preserving-mixed-v1",
+        outputs={"packed-tensors": "panels_gu.i4k", "tensor-map": "tensor_map.u64"},
+    ),
     ("i8-panel", 1, "v2", "resident-full-k-i8-i32-bf16-column-scale-v1"): Recipe(
         layout_version="full-k-colscale-n128-k128-nfrag-kfrag-k8-n8-v2",
         recipe_version="loom-f16-dequant-bf16-absmax-rne-i8-v1",
