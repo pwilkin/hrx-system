@@ -1,0 +1,92 @@
+{
+  "schema_version": 2,
+  "scope": "assets",
+  "origins": {
+    "checkpoint": {
+      "requested": {
+        "kind": "hf",
+        "repository": "bartowski/Qwen3.8-27B-GGUF",
+        "revision": "87410e7b9a5c21e6ca70c0c9cc5237de909fe621"
+      },
+      "resolved": {
+        "revision": "87410e7b9a5c21e6ca70c0c9cc5237de909fe621"
+      }
+    },
+    "document": {
+      "requested": {
+        "kind": "url",
+        "url": "https://huggingface.co/ilintar/Qwen3.8-27B-hybrid-loom/resolve/95db4947474bb0514e46ccad4a685188a051ee97/"
+      }
+    },
+    "drafter": {
+      "requested": {
+        "kind": "hf",
+        "repository": "z-lab/Qwen3.8-27B-DFlash2-GGUF",
+        "revision": "2d9571f8ce46e151f61c6499c99dee6079e1d610"
+      },
+      "resolved": {
+        "revision": "2d9571f8ce46e151f61c6499c99dee6079e1d610"
+      }
+    }
+  },
+  "files": [
+    {
+      "origin": "@checkpoint/Qwen3.8-27B-Q4_K_M.gguf",
+      "size": 17442399968,
+      "sha256": "880a52af8317974f7b4b064a6bc29ff49e188b91aa218e08eea3078b6b1cc673"
+    },
+    {
+      "origin": "@checkpoint/mmproj-Qwen3.8-27B-f16.gguf",
+      "size": 927607008,
+      "sha256": "cb0a71fe9b84af2552fc6260acf8e9773a29d115c683aba01c72a7ac537b212b"
+    },
+    {
+      "origin": "@document/tokenizer.json",
+      "size": 9833560,
+      "sha256": "ee20a0ca8532087074711e292a9c7d12f8ef1229676e8259260187f93286b29d"
+    },
+    {
+      "origin": "@drafter/Qwen3.8-27B-DFlash2-Q4_K_M.gguf",
+      "size": 1143006816,
+      "sha256": "1a25c56858e1ebe93f2718ac1d49d1151f9323325c1bbfd6209370f4db131ebd"
+    },
+    {
+      "origin": "parameter/derived-cache-raw/d01050a53ee45f9bb4e6c56dd600d3bf029d7bb8a5836464ba15346e35c42eb3/colscale_gu.f32",
+      "size": 5373952,
+      "sha256": "fb2b917b4a326cc5bb9e8f047187ba375f66ed56809771de9e32adef11659eb6",
+      "transform": {
+        "kind": "i8-panel",
+        "version": 1,
+        "source": "parameter/Qwen3.8-27B-Q4_K_M.gguf",
+        "layout": "v2",
+        "cache": "parameter/derived-cache-raw",
+        "output": "colscale",
+        "kernel_version": "resident-full-k-i8-i32-bf16-column-scale-v1"
+      },
+      "derived": {
+        "source": "@checkpoint/Qwen3.8-27B-Q4_K_M.gguf",
+        "layout_version": "full-k-colscale-n128-k128-nfrag-kfrag-k8-n8-v2",
+        "recipe_version": "loom-f16-dequant-bf16-absmax-rne-i8-v1"
+      }
+    },
+    {
+      "origin": "parameter/derived-cache-raw/d01050a53ee45f9bb4e6c56dd600d3bf029d7bb8a5836464ba15346e35c42eb3/panels_gu.i8",
+      "size": 6878658560,
+      "sha256": "f748907f7ea55901c6b0a8e5296c45ac6b3f2d1bd499d572c59af9ae1e013891",
+      "transform": {
+        "kind": "i8-panel",
+        "version": 1,
+        "source": "parameter/Qwen3.8-27B-Q4_K_M.gguf",
+        "layout": "v2",
+        "cache": "parameter/derived-cache-raw",
+        "output": "resident-halves",
+        "kernel_version": "resident-full-k-i8-i32-bf16-column-scale-v1"
+      },
+      "derived": {
+        "source": "@checkpoint/Qwen3.8-27B-Q4_K_M.gguf",
+        "layout_version": "full-k-colscale-n128-k128-nfrag-kfrag-k8-n8-v2",
+        "recipe_version": "loom-f16-dequant-bf16-absmax-rne-i8-v1"
+      }
+    }
+  ]
+}
