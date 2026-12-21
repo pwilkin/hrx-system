@@ -883,7 +883,9 @@ static iree_status_t iree_hal_amd_gpu_aql_command_dispatch(
         iree_hal_command_buffer_profile_id(&buffer->base);
     capture.event.command_index = buffer->program->operation_count;
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_profile_commands_append(
-        buffer->program->profile, capture));
+        buffer->program->profile, capture,
+        (iree_hal_amd_gpu_profile_interval_t){
+            .omission = IREE_HAL_PROFILE_COLLECTION_REASON_RECORDING}));
     // Private template operand, replaced before a native header is published.
     target->words[14] = block->dispatches.count + 1;
   }

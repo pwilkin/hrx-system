@@ -18,6 +18,7 @@
 #include "iree/hal/driver/amd/gpu/queue/file_transfer.h"
 #include "iree/hal/driver/amd/gpu/queue/host_call.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/backing.h"
+#include "iree/hal/driver/amd/gpu/queue/pm4/capture.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/command_buffer.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/commands.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/dispatch.h"
@@ -118,6 +119,8 @@ struct iree_hal_amd_gpu_pm4_queue_t {
   } release;
   // Optional device-owned session, changed only under idle begin/end.
   iree_hal_amd_gpu_profile_t* profile;
+  // Packets of the session's counter sampling, or NULL. Owned by |profile|.
+  const iree_hal_amd_gpu_pm4_capture_program_t* sampling;
   // Persistent native boundary submission borrowed by host calls.
   iree_hal_amd_gpu_host_call_executor_t host_executor;
   // Persistent services borrowed by file transfers.
@@ -266,6 +269,14 @@ static_assert(
     sizeof(((iree_hal_amd_gpu_pm4_queue_t*)0)->completed) ==
         iree_hardware_destructive_interference_size,
     "completion credit and enrollment occupy one observer cache line");
+
+// Returns the sample storage |operation| needs on |queue|.
+static inline uint64_t iree_hal_amd_gpu_pm4_sample_length(
+    const iree_hal_amd_gpu_pm4_queue_t* queue,
+    const iree_hal_amd_gpu_profile_operation_t* operation) {
+  return iree_hal_amd_gpu_profile_storage_length(
+      operation, queue->sampling ? queue->sampling->result_length : 0);
+}
 
 // Rejects an unpublished capture and releases its final host ownership.
 // Consumes status and submission; previously accepted pieces retain their refs.

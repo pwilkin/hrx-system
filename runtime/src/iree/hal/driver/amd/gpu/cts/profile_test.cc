@@ -620,6 +620,99 @@ TEST_P(GpuNativeProfileTest, ExistingAcquiredQueueParticipatesInCapture) {
   EXPECT_FALSE(sink.write_after_end);
 }
 
+// The fixture's ring cannot hold the counter packets of a direct dispatch.
+// Recordings keep theirs outside of it.
+TEST_P(GpuNativeProfileTest, CounterPacketsThatExceedTheRingAreSkipped) {
+  ASSERT_NO_FATAL_FAILURE(End());
+  iree::hal::cts::TestProfileSink sink;
+  iree::hal::cts::TestProfileSinkInitialize(&sink);
+  iree::hal::cts::DeviceProfilingScope capture(device_);
+  const iree_hal_device_profiling_options_t options = {
+      .data_families = IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES,
+      .sink = iree::hal::cts::TestProfileSinkAsBase(&sink),
+  };
+  const bool supported = iree_any_bit_set(
+      iree_hal_queue_family_spec(iree_hal_queue_family(queues_[0]))->flags,
+      IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_CAPTURES);
+  if (!supported) {
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_UNIMPLEMENTED, capture.Begin(&options));
+    EXPECT_EQ(sink.begin_count, 0);
+    return;
+  }
+  IREE_ASSERT_OK(capture.Begin(&options));
+  Ref<iree_hal_buffer_t> output;
+  IREE_ASSERT_OK(iree_hal_pool_allocate_buffer(
+      pool_, iree_hal_make_pool_reservation_request(4, 4),
+      iree_infinite_timeout(), output.out()));
+  Ref<iree_hal_executable_t> executable;
+  iree_hal_executable_function_t function;
+  ASSERT_NO_FATAL_FAILURE(Load(executable, function));
+  Ref<iree_hal_command_buffer_t> recording;
+  ASSERT_NO_FATAL_FAILURE(
+      Record(executable, function,
+             IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_DISPATCH_METADATA, 3, false, 0,
+             recording.out()));
+  Ref<iree_hal_semaphore_t> done;
+  CreateSemaphore(done.out());
+  auto* timeline = done.get();
+  uint64_t previous = 0, next = 1;
+  uint32_t zero = 0, increment = 1, observed = 0;
+  IREE_ASSERT_OK(iree_hal_queue_fill_linear(queues_[0], {},
+                                            {1, &timeline, &next}, output, 0, 4,
+                                            &zero, 4, nullptr, 0));
+  auto config = iree_hal_make_static_dispatch_config(1, 1, 1);
+  config.workgroup_size[0] = 32;
+  config.workgroup_size[1] = config.workgroup_size[2] = 1;
+  auto reference = iree_hal_make_buffer_ref(output, 0, 4);
+  iree_hal_buffer_binding_t binding = {.buffer = output, .length = 4};
+  // More executions than the queue has retirement slots.
+  constexpr uint32_t kRounds = 8;
+  for (uint32_t i = 0; i < kRounds; ++i) {
+    previous = next++;
+    IREE_ASSERT_OK(iree_hal_queue_dispatch(
+        queues_[0], {1, &timeline, &previous}, {1, &timeline, &next},
+        executable, function, config,
+        iree_make_const_byte_span(&increment, sizeof(increment)),
+        {1, &reference}, nullptr, 0));
+    previous = next++;
+    IREE_ASSERT_OK(iree_hal_queue_execute(queues_[0], {1, &timeline, &previous},
+                                          {1, &timeline, &next}, recording,
+                                          {1, &binding}, 0));
+  }
+  previous = next++;
+  IREE_ASSERT_OK(iree_hal_queue_download_linear(
+      queues_[0], {1, &timeline, &previous}, {1, &timeline, &next}, output, 0,
+      &observed, sizeof(observed), nullptr));
+  ASSERT_NO_FATAL_FAILURE(Wait(done, next));
+  // Three recorded dispatches add 1, 2 and 3.
+  EXPECT_EQ(observed, kRounds * 7);
+  IREE_ASSERT_OK(capture.End());
+  EXPECT_EQ(sink.counter_samples.size(), kRounds * 3);
+  ASSERT_FALSE(sink.collections.empty());
+  const auto& collection = sink.collections.back();
+  EXPECT_EQ(collection.reasons, IREE_HAL_PROFILE_COLLECTION_REASON_CAPACITY);
+  EXPECT_EQ(collection.selected_count, kRounds * 4);
+  EXPECT_EQ(collection.delivered_count, kRounds * 3);
+  EXPECT_EQ(collection.skipped_count, kRounds);
+  EXPECT_EQ(collection.contended_count, 0u);
+  for (const auto& sample : sink.counter_samples) {
+    EXPECT_FALSE(sample.record.flags &
+                 IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_DISPATCH_EVENT);
+    EXPECT_TRUE(sample.record.flags &
+                IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_COMMAND_OPERATION);
+    // One workgroup of 32 workitems, whichever wave size the kernel has.
+    for (const auto& counter : sink.counters) {
+      if (counter.name == "workitems") {
+        uint64_t count = 0;
+        for (uint32_t i = 0; i < counter.record.sample_value_count; ++i) {
+          count += sample.values[counter.record.sample_value_offset + i];
+        }
+        EXPECT_EQ(count, 32u);
+      }
+    }
+  }
+}
+
 TEST_P(GpuNativeDispatchProfileTest, DirectSamplesSurviveExecutableRelease) {
   Ref<iree_hal_buffer_t> output;
   IREE_ASSERT_OK(iree_hal_pool_allocate_buffer(

@@ -72,11 +72,22 @@ iree_status_t iree_hal_amd_gpu_pm4_capture_program_create(
 void iree_hal_amd_gpu_pm4_capture_program_free(
     iree_hal_amd_gpu_pm4_capture_program_t* program);
 
+// Returns the words of both sequences around one measured dispatch. Zero for
+// NULL, which measures nothing.
+static inline uint32_t iree_hal_amd_gpu_pm4_sampling_word_count(
+    const iree_hal_amd_gpu_pm4_capture_program_t* program) {
+  return program ? program->begin.word_count + program->end.word_count : 0;
+}
+
 // Writes |sequence| for the result at |result_address| and returns the end of
 // the written words.
 uint32_t* iree_hal_amd_gpu_pm4_capture_sequence_emit(
     const iree_hal_amd_gpu_pm4_capture_sequence_t* sequence,
     uint64_t result_address, uint32_t* words);
+
+// Forgets the record previously written to |result|. Call it before |result| is
+// reused so that a missing write is not decoded as the earlier one.
+void iree_hal_amd_gpu_pm4_capture_result_reset(void* result);
 
 // Decodes a retired result record of |result_length| bytes at eight-byte
 // alignment. |out_values| holds the layout's value_count entries. Returns

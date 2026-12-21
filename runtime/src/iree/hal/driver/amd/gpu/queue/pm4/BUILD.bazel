@@ -193,6 +193,7 @@ iree_runtime_cc_library(
         "//runtime/src/iree/hal/driver/amd/gpu/queue:recording",
         "//runtime/src/iree/hal/driver/amd/gpu/queue:timestamp",
         "//runtime/src/iree/hal/driver/amd/gpu/queue:transfer",
+        "//runtime/src/iree/hal/utils:counter_profile",
         "//runtime/src/iree/hal/utils:resource_set",
     ],
 )
@@ -500,6 +501,7 @@ iree_runtime_cc_library(
     deps = [
         ":backing",
         ":barrier",
+        ":capture",
         ":command_buffer",
         ":commands",
         ":dispatch",
@@ -522,6 +524,7 @@ iree_runtime_cc_library(
         "//runtime/src/iree/hal",
         "//runtime/src/iree/hal/driver/amd:status",
         "//runtime/src/iree/hal/driver/amd/fabric:memory",
+        "//runtime/src/iree/hal/driver/amd/gpu:capture",
         "//runtime/src/iree/hal/driver/amd/gpu:completion",
         "//runtime/src/iree/hal/driver/amd/gpu:context",
         "//runtime/src/iree/hal/driver/amd/gpu:dispatch",
@@ -549,6 +552,7 @@ iree_runtime_cc_library(
         "//runtime/src/iree/hal/driver/amd/gpu/queue:transfer",
         "//runtime/src/iree/hal/driver/amd/gpu/queue:user_queue",
         "//runtime/src/iree/hal/driver/amd/gpu/queue/pm4/kmq:storage",
+        "//runtime/src/iree/hal/utils:counter_profile",
         "//runtime/src/iree/hal/utils:host_wait",
     ],
 )
@@ -593,7 +597,9 @@ iree_runtime_cc_test(
     srcs = ["publication_test.cc"],
     target_compatible_with = _NATIVE_DEVICE_COMPATIBLE_WITH,
     deps = [
+        ":capture",
         ":queue",
+        "//runtime/src/iree/hal/cts/util:profile_test_util",
         "//runtime/src/iree/hal/driver/amd/gpu/queue:builtin",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",

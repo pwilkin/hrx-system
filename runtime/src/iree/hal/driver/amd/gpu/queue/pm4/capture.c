@@ -281,6 +281,10 @@ uint32_t* iree_hal_amd_gpu_pm4_capture_sequence_emit(
   return words + sequence->word_count;
 }
 
+void iree_hal_amd_gpu_pm4_capture_result_reset(void* result) {
+  ((iree_hal_amd_gpu_pm4_capture_header_t*)result)->signature = 0;
+}
+
 iree_status_t iree_hal_amd_gpu_pm4_capture_program_decode(
     const iree_hal_amd_gpu_pm4_capture_program_t* program, const void* result,
     uint64_t* out_values, bool* out_contended) {

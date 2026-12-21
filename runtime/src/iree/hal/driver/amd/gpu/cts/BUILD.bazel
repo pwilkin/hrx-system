@@ -272,6 +272,7 @@ iree_runtime_cc_test(
         ":backends",
         ":dispatch_testdata",
         "//runtime/src/iree/hal/cts/command_buffer:capture_test",
+        "//runtime/src/iree/hal/cts/command_buffer:counter_sampling_test",
         "//runtime/src/iree/hal/cts/command_buffer:dispatch_multi_workgroup_test",
         "//runtime/src/iree/hal/cts/util:test_main",
     ],

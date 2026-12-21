@@ -11,6 +11,7 @@
 #include "iree/hal/driver/amd/gpu/queue/inputs.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/barrier.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/program.h"
+#include "iree/hal/utils/counter_profile.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +22,11 @@ extern "C" {
 // acquire native storage from the device-owned pool at end. Both the recorder
 // and its sealed program borrow the family device. UNRETAINED controls
 // ownership of the caller's direct buffers and executables.
+//
+// |counters| is NULL outside a session that samples counters. With it, a
+// recording that keeps dispatch metadata places a counter interval around each
+// dispatch the session selects. An execution can skip all of them. |counters|
+// is retained until the recording ends.
 iree_status_t iree_hal_amd_gpu_pm4_command_buffer_create(
     const iree_hal_queue_family_t* family,
     iree_hal_amd_gpu_pm4_program_pool_t* pool,
@@ -29,12 +35,36 @@ iree_status_t iree_hal_amd_gpu_pm4_command_buffer_create(
     uint32_t maximum_group_segment_byte_length,
     uint32_t maximum_scratch_wave_byte_length,
     const iree_hal_amd_gpu_pm4_barrier_profile_t* profile,
-    iree_allocator_t host_allocator, iree_hal_command_buffer_t** out_buffer);
+    iree_hal_counter_profile_t* counters, iree_allocator_t host_allocator,
+    iree_hal_command_buffer_t** out_buffer);
 
 // Compact recordings can use the command and argument ranges of the primary
 // submission. The bound limits both publisher work and the largest ring
 // reservation independent of queue geometry.
 enum { IREE_HAL_AMD_GPU_PM4_INLINE_BYTE_CAPACITY = 512 };
+
+// First packet headers of one recorded counter sequence.
+typedef struct iree_hal_amd_gpu_pm4_sampling_header_t {
+  // Header that executes the sequence.
+  uint32_t run;
+  // Header that turns the whole sequence into one NOP.
+  uint32_t skip;
+} iree_hal_amd_gpu_pm4_sampling_header_t;
+
+// Counter intervals a recording places around its own dispatches.
+typedef struct iree_hal_amd_gpu_pm4_sampling_t {
+  // Result records one execution writes.
+  uint32_t count;
+  // Bytes of one result record, or zero if the recording has no value slots for
+  // sampling.
+  uint32_t result_length;
+  // Identifies the counter selection of the packets.
+  uint32_t signature;
+  // Headers of the sequence before each sampled dispatch.
+  iree_hal_amd_gpu_pm4_sampling_header_t begin;
+  // Headers of the sequence after each sampled dispatch.
+  iree_hal_amd_gpu_pm4_sampling_header_t end;
+} iree_hal_amd_gpu_pm4_sampling_t;
 
 // Separately retained cold recording facts read directly by publication. The
 // public recording owns user resources; this object contains sealed execution
@@ -80,6 +110,8 @@ typedef struct iree_hal_amd_gpu_pm4_command_program_t {
   // Optional host-only dispatch attribution, independently retainable by a
   // sink.
   iree_hal_amd_gpu_profile_commands_t* profile;
+  // Counter intervals for profiling sessions. Requires |profile|.
+  iree_hal_amd_gpu_pm4_sampling_t sampling;
 } iree_hal_amd_gpu_pm4_command_program_t;
 
 // Retains/releases sealed native program state independently of the recording
@@ -123,6 +155,14 @@ iree_status_t iree_hal_amd_gpu_pm4_command_invocation_initialize(
 void iree_hal_amd_gpu_pm4_command_invocation_deinitialize(
     iree_hal_amd_gpu_pm4_command_invocation_t* invocation);
 
+// Sample storage of one execution. Zero skips the packets that write there.
+typedef struct iree_hal_amd_gpu_pm4_sample_addresses_t {
+  // First timestamp pair.
+  uint64_t timestamps;
+  // First counter result record.
+  uint64_t captures;
+} iree_hal_amd_gpu_pm4_sample_addresses_t;
+
 // Prepares a bounded one-shot recording after its dependencies are admitted.
 // |words| provides INLINE_BYTE_CAPACITY bytes of host scratch for the complete
 // image. On success its first entry.word_count words form the primary packet
@@ -130,8 +170,8 @@ void iree_hal_amd_gpu_pm4_command_invocation_deinitialize(
 iree_status_t iree_hal_amd_gpu_pm4_command_invocation_inline(
     const iree_hal_amd_gpu_pm4_command_invocation_t* invocation,
     uint32_t queue_ordinal, uint64_t cooperative_address, uint64_t dispatch_id,
-    uint64_t profile_address, uint64_t argument_address, void* arguments,
-    uint32_t* words);
+    iree_hal_amd_gpu_pm4_sample_addresses_t samples, uint64_t argument_address,
+    void* arguments, uint32_t* words);
 
 // Resolves the dense input vector after dependencies commit backing addresses.
 // The shader path writes its separate values mapping. A bounded packet plan
@@ -141,8 +181,8 @@ iree_status_t iree_hal_amd_gpu_pm4_command_invocation_inline(
 iree_status_t iree_hal_amd_gpu_pm4_command_invocation_write(
     const iree_hal_amd_gpu_pm4_command_invocation_t* invocation,
     uint32_t queue_ordinal, uint64_t cooperative_address, uint64_t dispatch_id,
-    uint64_t continuation, uint64_t profile_address, uint64_t* values,
-    uint32_t* out_fixup_words);
+    uint64_t continuation, iree_hal_amd_gpu_pm4_sample_addresses_t samples,
+    uint64_t* values, uint32_t* out_fixup_words);
 
 #ifdef __cplusplus
 }  // extern "C"

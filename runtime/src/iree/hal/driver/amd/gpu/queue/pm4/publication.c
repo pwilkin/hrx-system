@@ -10,6 +10,7 @@
 #include "iree/hal/driver/amd/gpu/queue/blit.h"
 #include "iree/hal/driver/amd/gpu/queue/control_program.h"
 #include "iree/hal/driver/amd/gpu/queue/dma_transfer.h"
+#include "iree/hal/driver/amd/gpu/queue/pm4/capture.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/state.h"
 
 // A local compute join followed by full cache acquisition establishes the
@@ -607,6 +608,26 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_transfer(
       words, after, arguments->end, chunk.download, terminal);
 }
 
+// Gives |operation| its reserved sample storage. Results left there by earlier
+// work are forgotten so that they cannot pass for new ones.
+static void iree_hal_amd_gpu_pm4_commit_samples(
+    iree_hal_amd_gpu_pm4_queue_t* queue, uint64_t offset, uint64_t end,
+    iree_hal_amd_gpu_profile_operation_t* operation) {
+  uint8_t* storage = queue->samples->current->memory.contents.data + offset;
+  operation->completion.samples = (const void*)storage;
+  operation->completion.samples_end = end;
+  const uint32_t capture_count =
+      iree_hal_amd_gpu_profile_capture_count(operation);
+  uint8_t* results =
+      storage + iree_hal_amd_gpu_profile_captures_offset(operation);
+  for (uint32_t i = 0; i < capture_count; ++i) {
+    iree_hal_amd_gpu_pm4_capture_result_reset(
+        results + (uint64_t)i * queue->sampling->result_length);
+  }
+  iree_hal_amd_gpu_byte_storage_pool_commit(queue->samples, end,
+                                            queue->kernel != NULL);
+}
+
 static_assert(
     IREE_HAL_AMD_GPU_PM4_INLINE_BYTE_CAPACITY / sizeof(uint32_t) + 8 <=
         IREE_HAL_AMD_GPU_PM4_DISPATCH_MAX_WORDS,
@@ -627,14 +648,15 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
   iree_hal_amd_gpu_program_t* program = &command->resident;
   iree_hal_amd_gpu_profile_operation_t* profile =
       iree_hal_amd_gpu_pm4_submission_profile(submission);
-  const uint64_t sample_length = profile ? (uint64_t)profile->completion.count *
-                                               profile->completion.sample_stride
-                                         : 0;
+  const uint64_t sample_length =
+      profile ? iree_hal_amd_gpu_pm4_sample_length(queue, profile) : 0;
   uint64_t sample_offset = 0, sample_end = 0;
   if (sample_length) {
     const iree_hal_amd_gpu_byte_reservation_t sample =
         iree_hal_amd_gpu_byte_storage_pool_reserve(
-            queue->samples, sample_length, 8, &sample_offset, &sample_end);
+            queue->samples, sample_length,
+            IREE_HAL_AMD_GPU_PROFILE_STORAGE_ALIGNMENT, &sample_offset,
+            &sample_end);
     if (sample != IREE_HAL_AMD_GPU_BYTE_RESERVED) {
       return sample == IREE_HAL_AMD_GPU_BYTE_GROW
                  ? IREE_HAL_AMD_GPU_PM4_PUBLICATION_GROW_SAMPLES
@@ -743,19 +765,25 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
                     4
           : 0;
   uint8_t* upload = arguments->memory.contents.data + offset;
-  const uint64_t sample_address =
-      sample_length ? queue->samples->current->address + sample_offset : 0;
+  iree_hal_amd_gpu_pm4_sample_addresses_t samples = {0};
+  if (sample_length) {
+    samples.timestamps = queue->samples->current->address + sample_offset;
+    if (iree_hal_amd_gpu_profile_capture_count(profile)) {
+      samples.captures = samples.timestamps +
+                         iree_hal_amd_gpu_profile_captures_offset(profile);
+    }
+  }
   uint32_t prepared_words[IREE_HAL_AMD_GPU_PM4_INLINE_BYTE_CAPACITY / 4];
   iree_status_t status = iree_ok_status();
   if (command->inline_program) {
     status = iree_hal_amd_gpu_pm4_command_invocation_inline(
         invocation, queue->options.queue_ordinal, queue->grid.address,
-        dispatch_id, sample_address, arguments->address + offset, upload,
+        dispatch_id, samples, arguments->address + offset, upload,
         prepared_words);
   } else if (update.shader_fixup_count || update.fixup_word_count) {
     status = iree_hal_amd_gpu_pm4_command_invocation_write(
         invocation, queue->options.queue_ordinal, queue->grid.address,
-        dispatch_id, continuation, sample_address,
+        dispatch_id, continuation, samples,
         update.shader_fixup_count
             ? (void*)(queue->values.current->memory.contents.data +
                       values_offset)
@@ -774,11 +802,8 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
                                               queue->kernel != NULL);
   }
   if (sample_length) {
-    profile->completion.samples =
-        (void*)(queue->samples->current->memory.contents.data + sample_offset);
-    profile->completion.samples_end = sample_end;
-    iree_hal_amd_gpu_byte_storage_pool_commit(queue->samples, sample_end,
-                                              queue->kernel != NULL);
+    iree_hal_amd_gpu_pm4_commit_samples(queue, sample_offset, sample_end,
+                                        profile);
   }
   queue->producer.ring.reserved_words = candidate.reserved_words;
   queue->producer.dispatch_count = dispatch_id + command->dispatch_count;
@@ -835,15 +860,18 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
                                                        dispatch_request->flags)
                : (iree_hal_amd_gpu_pm4_dispatch_storage_t){0};
   iree_hal_amd_gpu_profile_operation_t* profile = request->profile;
-  const uint64_t sample_length = dispatch && profile
-                                     ? (uint64_t)profile->completion.count *
-                                           profile->completion.sample_stride
-                                     : 0;
+  const uint64_t sample_length =
+      dispatch && profile ? iree_hal_amd_gpu_pm4_sample_length(queue, profile)
+                          : 0;
+  const iree_hal_amd_gpu_pm4_capture_program_t* sampling =
+      sample_length && profile->sampled_count ? queue->sampling : NULL;
   uint64_t sample_offset = 0, sample_end = 0;
   if (sample_length) {
     const iree_hal_amd_gpu_byte_reservation_t sample =
         iree_hal_amd_gpu_byte_storage_pool_reserve(
-            queue->samples, sample_length, 8, &sample_offset, &sample_end);
+            queue->samples, sample_length,
+            IREE_HAL_AMD_GPU_PROFILE_STORAGE_ALIGNMENT, &sample_offset,
+            &sample_end);
     if (sample != IREE_HAL_AMD_GPU_BYTE_RESERVED) {
       return sample == IREE_HAL_AMD_GPU_BYTE_GROW
                  ? IREE_HAL_AMD_GPU_PM4_PUBLICATION_GROW_SAMPLES
@@ -940,6 +968,7 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
                          sizeof(iree_hal_amd_gpu_grid_sync_t) / sizeof(uint32_t)
                    : 0) +
       (cooperative && indirect_parameters ? 6 : 0) + (sample_length ? 16 : 0) +
+      iree_hal_amd_gpu_pm4_sampling_word_count(sampling) +
       iree_hal_amd_gpu_pm4_barrier_word_count(grid_source) +
       iree_hal_amd_gpu_pm4_barrier_word_count(before) +
       iree_hal_amd_gpu_pm4_barrier_tail_word_count(after) +
@@ -1085,6 +1114,16 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
           words, &queue->options.programs->grids, address,
           queue->options.barriers.shader);
     }
+    const uint64_t sample_address =
+        sample_length ? queue->samples->current->address + sample_offset : 0;
+    const uint64_t capture_address =
+        sampling
+            ? sample_address + iree_hal_amd_gpu_profile_captures_offset(profile)
+            : 0;
+    if (sampling) {
+      words = iree_hal_amd_gpu_pm4_capture_sequence_emit(
+          &sampling->begin, capture_address, words);
+    }
     const iree_hal_amd_gpu_pm4_launch_inputs_t inputs = {
         .dispatch_pointer = packet_address,
         .kernarg_pointer = argument_address,
@@ -1098,15 +1137,9 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
         dispatch_request->launch.geometry.group_segment_byte_length, &inputs);
     const uint32_t initiator = iree_hal_amd_gpu_pm4_launch_dispatch_initiator(
         &function->launch, dispatch_request->launch.geometry.partial_size);
-    const uint64_t sample_address =
-        sample_length ? queue->samples->current->address + sample_offset : 0;
     if (sample_length) {
-      profile->completion.samples =
-          (void*)(queue->samples->current->memory.contents.data +
-                  sample_offset);
-      profile->completion.samples_end = sample_end;
-      iree_hal_amd_gpu_byte_storage_pool_commit(queue->samples, sample_end,
-                                                queue->kernel != NULL);
+      iree_hal_amd_gpu_pm4_commit_samples(queue, sample_offset, sample_end,
+                                          profile);
       words = iree_hal_amd_gpu_pm4_emit_compute_flush(words);
       words = iree_hal_amd_gpu_pm4_emit_clock(words, sample_address, true);
     }
@@ -1120,6 +1153,10 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
     if (sample_length) {
       words = iree_hal_amd_gpu_pm4_emit_compute_flush(words);
       words = iree_hal_amd_gpu_pm4_emit_clock(words, sample_address + 8, true);
+    }
+    if (sampling) {
+      words = iree_hal_amd_gpu_pm4_capture_sequence_emit(
+          &sampling->end, capture_address, words);
     }
   }
   return iree_hal_amd_gpu_pm4_publish_commit(

@@ -28,6 +28,9 @@ enum {
   IREE_HAL_AMD_GPU_PM4_VALUE_FIRST_INPUT = 3,
   IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_ADDRESS = 3,
   IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_HEADER = 4,
+  IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_ADDRESS = 5,
+  IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_BEGIN = 6,
+  IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_END = 7,
   IREE_HAL_AMD_GPU_PM4_SITE_QUEUE = 0,
   IREE_HAL_AMD_GPU_PM4_SITE_PROGRAM = 1,
 };
@@ -100,14 +103,19 @@ typedef struct iree_hal_amd_gpu_pm4_command_buffer_t {
     // UINT32_MAX if it always executes.
     uint32_t optional_slot;
   } capture;
+  // Counter sampling of the profiling session active at creation, retained
+  // until the recording ends. NULL when the recording does not sample.
+  iree_hal_counter_profile_t* counters;
 } iree_hal_amd_gpu_pm4_command_buffer_t;
 
-// Profile-capable recordings reserve a sample base and packet header. Ordinary
-// recordings have no profiling inputs or packets.
+// Profile-capable recordings reserve a sample base and packet header. Those
+// that sample counters also reserve a result base and two packet headers.
+// Ordinary recordings have no profiling inputs or packets.
 static uint32_t iree_hal_amd_gpu_pm4_command_first_input(
     const iree_hal_amd_gpu_pm4_command_buffer_t* buffer) {
   return IREE_HAL_AMD_GPU_PM4_VALUE_FIRST_INPUT +
-         (buffer->program->profile ? 2 : 0);
+         (buffer->program->profile ? 2 : 0) +
+         (buffer->program->sampling.result_length ? 3 : 0);
 }
 
 void iree_hal_amd_gpu_pm4_command_program_retain(
@@ -153,6 +161,7 @@ static void iree_hal_amd_gpu_pm4_command_buffer_destroy(
   }
   iree_hal_resource_set_free(buffer->resources);
   iree_hal_resource_set_free(buffer->capture.sets);
+  iree_hal_counter_profile_release(buffer->counters);
   iree_arena_block_pool_deinitialize(&buffer->resource_blocks);
   iree_hal_amd_gpu_command_inputs_deinitialize(&buffer->inputs);
   iree_allocator_free(host_allocator, buffer);
@@ -168,7 +177,8 @@ iree_status_t iree_hal_amd_gpu_pm4_command_buffer_create(
     uint32_t maximum_group_segment_byte_length,
     uint32_t maximum_scratch_wave_byte_length,
     const iree_hal_amd_gpu_pm4_barrier_profile_t* profile,
-    iree_allocator_t host_allocator, iree_hal_command_buffer_t** out_buffer) {
+    iree_hal_counter_profile_t* counters, iree_allocator_t host_allocator,
+    iree_hal_command_buffer_t** out_buffer) {
   *out_buffer = NULL;
   if (binding_capacity >= UINT32_MAX) {
     return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
@@ -226,6 +236,20 @@ iree_status_t iree_hal_amd_gpu_pm4_command_buffer_create(
     record.physical_device_ordinal = 0;
     status = iree_hal_amd_gpu_profile_commands_create(
         &record, host_allocator, &buffer->program->profile);
+  }
+  if (iree_status_is_ok(status) && counters && buffer->program->profile) {
+    buffer->counters = counters;
+    iree_hal_counter_profile_retain(counters);
+    const iree_hal_amd_gpu_pm4_capture_program_t* capture =
+        iree_hal_amd_gpu_capture_set_program(
+            iree_hal_counter_profile_capture_set(counters));
+    buffer->program->sampling = (iree_hal_amd_gpu_pm4_sampling_t){
+        .result_length = capture->result_length,
+        .signature = capture->signature,
+        .begin = {.run = capture->begin.words[0],
+                  .skip = capture->begin.skip_header},
+        .end = {.run = capture->end.words[0], .skip = capture->end.skip_header},
+    };
   }
   if (iree_status_is_ok(status) &&
       !iree_any_bit_set(mode, IREE_HAL_COMMAND_BUFFER_MODE_UNRETAINED)) {
@@ -488,6 +512,8 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_end(
   if (buffer->capture.sets) {
     iree_hal_resource_set_freeze(buffer->capture.sets);
   }
+  iree_hal_counter_profile_release(buffer->counters);
+  buffer->counters = NULL;
   if (!buffer->program->fixup_word_count) {
     iree_hal_amd_gpu_recording_deinitialize(&buffer->recording.storage);
   }
@@ -639,6 +665,26 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_buffer_timestamp(
                   iree_hal_amd_gpu_control_timestamp()));
 }
 
+// Appends the packets of |sequence|, which write to |address_offset| bytes past
+// the input |address_value|. |out_offset| receives the position of their first
+// header.
+static iree_status_t iree_hal_amd_gpu_pm4_command_capture_sequence(
+    iree_hal_amd_gpu_pm4_command_buffer_t* buffer,
+    const iree_hal_amd_gpu_pm4_capture_sequence_t* sequence,
+    uint32_t address_value, uint64_t address_offset, uint32_t* out_offset) {
+  uint32_t* words = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_recording_commands(
+      &buffer->recording, sequence->word_count, out_offset, &words));
+  memcpy(words, sequence->words, sequence->word_count * sizeof(*words));
+  for (uint32_t i = 0; i < sequence->fixup_count; ++i) {
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_pointer(
+        buffer, false, *out_offset + sequence->fixups[i].word_offset * 4,
+        address_value, address_offset + sequence->fixups[i].byte_offset,
+        false));
+  }
+  return iree_ok_status();
+}
+
 // Appends one boundary of the open capture interval. Its packets wait for
 // earlier compute work themselves, so only recorded cache actions and copies
 // remain to be ordered before them.
@@ -654,17 +700,9 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_capture_boundary(
                     .execution = IREE_HAL_AMD_GPU_PM4_BARRIER_EXECUTION_DMA}));
   }
   uint32_t offset = 0;
-  uint32_t* words = NULL;
-  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_recording_commands(
-      &buffer->recording, sequence->word_count, &offset, &words));
-  memcpy(words, sequence->words, sequence->word_count * sizeof(*words));
-  for (uint32_t i = 0; i < sequence->fixup_count; ++i) {
-    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_pointer(
-        buffer, false, offset + sequence->fixups[i].word_offset * 4,
-        buffer->capture.address_value,
-        buffer->capture.address_offset + sequence->fixups[i].byte_offset,
-        false));
-  }
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_capture_sequence(
+      buffer, sequence, buffer->capture.address_value,
+      buffer->capture.address_offset, &offset));
   if (buffer->capture.optional_slot != UINT32_MAX) {
     uint32_t header_value = 0;
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_command_inputs_add_binding_switch(
@@ -721,9 +759,56 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_buffer_end_capture(
     iree_hal_command_buffer_t* base) {
   iree_hal_amd_gpu_pm4_command_buffer_t* buffer = (void*)base;
   IREE_RETURN_IF_ERROR(iree_status_clone(buffer->recording_status));
+  const iree_hal_amd_gpu_pm4_capture_program_t* program =
+      buffer->capture.program;
+  buffer->capture.program = NULL;
   return iree_hal_amd_gpu_pm4_command_record_status(
-      buffer, iree_hal_amd_gpu_pm4_command_capture_boundary(
-                  buffer, &buffer->capture.program->end));
+      buffer,
+      iree_hal_amd_gpu_pm4_command_capture_boundary(buffer, &program->end));
+}
+
+// Appends one boundary of the counter interval around the next result record's
+// dispatch. |header_value| lets each execution skip it.
+static iree_status_t iree_hal_amd_gpu_pm4_command_sampling_boundary(
+    iree_hal_amd_gpu_pm4_command_buffer_t* buffer,
+    const iree_hal_amd_gpu_pm4_capture_sequence_t* sequence,
+    uint32_t header_value) {
+  const iree_hal_amd_gpu_pm4_sampling_t* sampling = &buffer->program->sampling;
+  uint32_t offset = 0;
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_capture_sequence(
+      buffer, sequence, IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_ADDRESS,
+      (uint64_t)sampling->count * sampling->result_length, &offset));
+  return iree_hal_amd_gpu_recording_fixup(&buffer->recording.storage, offset,
+                                          header_value, 0, 0, 0);
+}
+
+// Decides whether the next dispatch gets a counter interval. Returns its
+// packets, or NULL with the reason why it has none.
+static const iree_hal_amd_gpu_pm4_capture_program_t*
+iree_hal_amd_gpu_pm4_command_select_sampling(
+    const iree_hal_amd_gpu_pm4_command_buffer_t* buffer,
+    iree_string_view_t function_name,
+    iree_hal_profile_collection_reasons_t* out_omission) {
+  const iree_hal_amd_gpu_pm4_command_program_t* program = buffer->program;
+  *out_omission = IREE_HAL_PROFILE_COLLECTION_REASON_RECORDING;
+  if (!buffer->counters ||
+      !iree_hal_counter_profile_selects(
+          buffer->counters, iree_hal_command_buffer_profile_id(&buffer->base),
+          program->operation_count, function_name)) {
+    return NULL;
+  }
+  if (buffer->capture.program) {
+    *out_omission = IREE_HAL_PROFILE_COLLECTION_REASON_APPLICATION_CAPTURE;
+    return NULL;
+  }
+  if (program->sampling.count >=
+      iree_hal_counter_profile_limit(buffer->counters)) {
+    *out_omission = IREE_HAL_PROFILE_COLLECTION_REASON_LIMIT;
+    return NULL;
+  }
+  *out_omission = IREE_HAL_PROFILE_COLLECTION_REASON_NONE;
+  return iree_hal_amd_gpu_capture_set_program(
+      iree_hal_counter_profile_capture_set(buffer->counters));
 }
 
 static iree_status_t iree_hal_amd_gpu_pm4_command_buffer_atomic_wait(
@@ -1297,6 +1382,17 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
         indirect ? (iree_hal_amd_gpu_kernarg_grid_t){0}
                  : function->base.kernarg->grid));
   }
+  // The interval opens after all preparation work and closes after the
+  // dispatch's end time, so it measures only the dispatch and leaves its
+  // duration alone.
+  iree_hal_amd_gpu_profile_interval_t interval = {0};
+  const iree_hal_amd_gpu_pm4_capture_program_t* sampling =
+      iree_hal_amd_gpu_pm4_command_select_sampling(
+          buffer, function->base.metadata->reflection_name, &interval.omission);
+  if (sampling) {
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_sampling_boundary(
+        buffer, &sampling->begin, IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_BEGIN));
+  }
   const uint32_t launch_words = function->launch.user_data_count
                                     ? 24 + function->launch.user_data_count
                                     : 22;
@@ -1358,8 +1454,14 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
     capture.event.flags |= IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_COMMAND_BUFFER;
     capture.event.command_buffer_id = iree_hal_command_buffer_profile_id(base);
     capture.event.command_index = buffer->program->operation_count;
+    interval.index = buffer->program->sampling.count;
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_profile_commands_append(
-        buffer->program->profile, capture));
+        buffer->program->profile, capture, interval));
+  }
+  if (sampling) {
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_sampling_boundary(
+        buffer, &sampling->end, IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_END));
+    ++buffer->program->sampling.count;
   }
   const uint16_t kernarg_word =
       iree_hal_amd_gpu_pm4_launch_user_data_word_offset(
@@ -1510,18 +1612,26 @@ void iree_hal_amd_gpu_pm4_command_invocation_deinitialize(
 static iree_status_t iree_hal_amd_gpu_pm4_command_values(
     const iree_hal_amd_gpu_pm4_command_invocation_t* invocation,
     uint32_t queue_ordinal, uint64_t cooperative_address, uint64_t dispatch_id,
-    uint64_t continuation, uint64_t profile_address, uint64_t image_base,
-    uint64_t* values) {
+    uint64_t continuation, iree_hal_amd_gpu_pm4_sample_addresses_t samples,
+    uint64_t image_base, uint64_t* values) {
   const iree_hal_amd_gpu_pm4_command_buffer_t* buffer =
       (const void*)invocation->command_buffer;
   values[IREE_HAL_AMD_GPU_PM4_VALUE_INSTANCE] = image_base;
   values[IREE_HAL_AMD_GPU_PM4_VALUE_DISPATCH_ID] = dispatch_id;
   values[IREE_HAL_AMD_GPU_PM4_VALUE_CONTINUATION] = continuation;
   if (buffer->program->profile) {
-    values[IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_ADDRESS] = profile_address;
+    values[IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_ADDRESS] = samples.timestamps;
     // Each disabled eight-word NOP consumes the compute join and clock read.
     values[IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_HEADER] =
-        profile_address ? UINT32_C(0xc0004600) : UINT32_C(0xc0061000);
+        samples.timestamps ? UINT32_C(0xc0004600) : UINT32_C(0xc0061000);
+  }
+  const iree_hal_amd_gpu_pm4_sampling_t* sampling = &buffer->program->sampling;
+  if (sampling->result_length) {
+    values[IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_ADDRESS] = samples.captures;
+    values[IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_BEGIN] =
+        samples.captures ? sampling->begin.run : sampling->begin.skip;
+    values[IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_END] =
+        samples.captures ? sampling->end.run : sampling->end.skip;
   }
   return iree_hal_amd_gpu_command_inputs_write(
       &buffer->inputs, invocation->bindings, queue_ordinal, cooperative_address,
@@ -1531,8 +1641,8 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_values(
 iree_status_t iree_hal_amd_gpu_pm4_command_invocation_inline(
     const iree_hal_amd_gpu_pm4_command_invocation_t* invocation,
     uint32_t queue_ordinal, uint64_t cooperative_address, uint64_t dispatch_id,
-    uint64_t profile_address, uint64_t argument_address, void* arguments,
-    uint32_t* words) {
+    iree_hal_amd_gpu_pm4_sample_addresses_t samples, uint64_t argument_address,
+    void* arguments, uint32_t* words) {
   const iree_hal_amd_gpu_pm4_inline_program_t* program =
       invocation->program->inline_program;
   uint64_t values[IREE_HAL_AMD_GPU_PM4_PACKET_FIXUP_VALUE_CAPACITY];
@@ -1540,8 +1650,8 @@ iree_status_t iree_hal_amd_gpu_pm4_command_invocation_inline(
   // into private data, with an addend measured from the start of the image.
   // Rebasing image byte zero places those references in the argument ring.
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_values(
-      invocation, queue_ordinal, cooperative_address, dispatch_id, 0,
-      profile_address, argument_address - program->data_offset, values));
+      invocation, queue_ordinal, cooperative_address, dispatch_id, 0, samples,
+      argument_address - program->data_offset, values));
   const uint8_t* image =
       (const uint8_t*)(program->fixups + program->fixup_count);
   memcpy(words, image,
@@ -1556,8 +1666,8 @@ iree_status_t iree_hal_amd_gpu_pm4_command_invocation_inline(
 iree_status_t iree_hal_amd_gpu_pm4_command_invocation_write(
     const iree_hal_amd_gpu_pm4_command_invocation_t* invocation,
     uint32_t queue_ordinal, uint64_t cooperative_address, uint64_t dispatch_id,
-    uint64_t continuation, uint64_t profile_address, uint64_t* values,
-    uint32_t* out_fixup_words) {
+    uint64_t continuation, iree_hal_amd_gpu_pm4_sample_addresses_t samples,
+    uint64_t* values, uint32_t* out_fixup_words) {
   const iree_hal_amd_gpu_pm4_command_buffer_t* buffer =
       (const void*)invocation->command_buffer;
   uint64_t local_values[IREE_HAL_AMD_GPU_PM4_PACKET_FIXUP_VALUE_CAPACITY];
@@ -1567,7 +1677,7 @@ iree_status_t iree_hal_amd_gpu_pm4_command_invocation_write(
   }
   iree_status_t status = iree_hal_amd_gpu_pm4_command_values(
       invocation, queue_ordinal, cooperative_address, dispatch_id, continuation,
-      profile_address, invocation->instance->address, values);
+      samples, invocation->instance->address, values);
   if (iree_status_is_ok(status) && packets) {
     iree_hal_amd_gpu_pm4_fixup_packets_emit(
         buffer->packet_fixups, buffer->program->resident.fixup_count, values,

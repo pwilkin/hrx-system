@@ -253,7 +253,7 @@ TEST_F(GpuNativeRecordingTest, PrimaryAcquisitionCoversOnlyLeadingVisibility) {
         // Immediate fills contain no private argument data.
         EXPECT_EQ(program.argument_length, 0u);
         IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_command_invocation_inline(
-            &invocation, 0, 0, 0, 0, 0, nullptr, inline_words.data()));
+            &invocation, 0, 0, 0, {}, 0, nullptr, inline_words.data()));
         words = inline_words.data();
       } else {
         words = reinterpret_cast<const uint32_t*>(

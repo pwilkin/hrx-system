@@ -9,6 +9,7 @@
 
 #include "iree/hal/api.h"
 #include "iree/hal/driver/amd/gpu/image/image.h"
+#include "iree/hal/utils/counter_profile.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -61,6 +62,14 @@ typedef struct iree_hal_amd_gpu_profile_dispatch_t {
   iree_hal_profile_dispatch_event_t event;
 } iree_hal_amd_gpu_profile_dispatch_t;
 
+// Counter interval around one dispatch.
+typedef struct iree_hal_amd_gpu_profile_interval_t {
+  // Position of the interval's result among those of one execution.
+  uint32_t index;
+  // Zero, or why the dispatch has no interval.
+  iree_hal_profile_collection_reasons_t omission;
+} iree_hal_amd_gpu_profile_interval_t;
+
 // Native dispatch interval owned through host retirement. PM4 samples bracket
 // dispatch issue and completion joins; AQL samples are written by firmware in
 // native completion signals. Raw ticks use the queue's declared frequency
@@ -101,11 +110,13 @@ void iree_hal_amd_gpu_profile_commands_retain(
     iree_hal_amd_gpu_profile_commands_t* commands);
 void iree_hal_amd_gpu_profile_commands_release(
     iree_hal_amd_gpu_profile_commands_t* commands);
-// Appends while recording and retains dispatch.executable. After sealing, all
-// consumers only read the array; no invocation revisits native command bytes.
+// Appends while recording and retains dispatch.executable. Intervals are
+// numbered in recording order. After sealing, all consumers only read the
+// array; no invocation revisits native command bytes.
 iree_status_t iree_hal_amd_gpu_profile_commands_append(
     iree_hal_amd_gpu_profile_commands_t* commands,
-    iree_hal_amd_gpu_profile_dispatch_t dispatch);
+    iree_hal_amd_gpu_profile_dispatch_t dispatch,
+    iree_hal_amd_gpu_profile_interval_t interval);
 uint32_t iree_hal_amd_gpu_profile_commands_count(
     const iree_hal_amd_gpu_profile_commands_t* commands);
 
@@ -122,18 +133,48 @@ typedef struct iree_hal_amd_gpu_profile_operation_t {
   // Whole-operation completion facts. Chunked execution derives independent
   // subranges and sample views in each native retirement record.
   iree_hal_amd_gpu_profile_completion_t completion;
+  // Leading counter results covered by the session's sample limit. Zero if the
+  // queue runs the operation without measuring it. All results of the operation
+  // follow its timestamp pairs in the same sample storage.
+  uint32_t sampled_count;
+  // iree_hal_profile_collection_reasons_t of an operation that is not measured.
+  uint16_t capture_omission;
   // The stream has received this operation, including a possible ring drop.
   bool recorded;
 } iree_hal_amd_gpu_profile_operation_t;
 
+// Alignment of an operation's sample storage and of its first counter result.
+#define IREE_HAL_AMD_GPU_PROFILE_STORAGE_ALIGNMENT 16
+
+// Returns how many counter results |operation| writes, including those beyond
+// the session's sample limit.
+uint32_t iree_hal_amd_gpu_profile_capture_count(
+    const iree_hal_amd_gpu_profile_operation_t* operation);
+
+// Returns the offset of the first counter result in |operation|'s storage.
+static inline uint64_t iree_hal_amd_gpu_profile_captures_offset(
+    const iree_hal_amd_gpu_profile_operation_t* operation) {
+  return iree_align_uint64((uint64_t)operation->completion.count *
+                               operation->completion.sample_stride,
+                           IREE_HAL_AMD_GPU_PROFILE_STORAGE_ALIGNMENT);
+}
+
+// Returns the sample storage |operation| needs: its timestamp pairs followed by
+// its counter results of |result_length| bytes. Zero if it records neither.
+uint64_t iree_hal_amd_gpu_profile_storage_length(
+    const iree_hal_amd_gpu_profile_operation_t* operation,
+    uint32_t result_length);
+
 // Begins the requested capture and emits device/queue metadata. Unsupported
 // families fail before starting a sink session. An empty request returns NULL.
 // The filter pattern is copied and the sink remains retained until end.
+// |counters| is retained and required exactly when counter samples are
+// requested; its stable clocks are given back at end.
 iree_status_t iree_hal_amd_gpu_profile_begin(
     const iree_hal_device_profiling_options_t* options,
     iree_hal_profile_session_id_t session_id, uint32_t queue_count,
-    uint64_t timestamp_frequency_hz, iree_allocator_t host_allocator,
-    iree_hal_amd_gpu_profile_t** out_profile);
+    uint64_t timestamp_frequency_hz, iree_hal_counter_profile_t* counters,
+    iree_allocator_t host_allocator, iree_hal_amd_gpu_profile_t** out_profile);
 
 // Prepares one device-assigned coordinate before the queue accepts work.
 // Existing streams and their completed records remain stable through queue
@@ -148,6 +189,11 @@ iree_status_t iree_hal_amd_gpu_profile_register_queue(
 bool iree_hal_amd_gpu_profile_captures_dispatches(
     const iree_hal_amd_gpu_profile_t* profile);
 bool iree_hal_amd_gpu_profile_timestamps_dispatches(
+    const iree_hal_amd_gpu_profile_t* profile);
+
+// Returns the session's counter sampling, or NULL without any. Borrowed from
+// |profile|, which may be NULL.
+iree_hal_counter_profile_t* iree_hal_amd_gpu_profile_counters(
     const iree_hal_amd_gpu_profile_t* profile);
 
 // Selects an entire recording using predicates known without visiting its

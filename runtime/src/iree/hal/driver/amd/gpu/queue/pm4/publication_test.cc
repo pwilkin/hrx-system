@@ -12,7 +12,9 @@
 #include <utility>
 #include <vector>
 
+#include "iree/hal/cts/util/profile_test_util.h"
 #include "iree/hal/driver/amd/gpu/queue/builtin.h"
+#include "iree/hal/driver/amd/gpu/queue/pm4/capture.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/state.h"
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
@@ -106,7 +108,8 @@ class PublicationTest
     IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_command_buffer_create(
         &family_, &programs_, IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
         IREE_HAL_COMMAND_CATEGORY_TRANSFER, 0, 65536, 0,
-        &queue_.options.barriers, iree_allocator_system(), &recording));
+        &queue_.options.barriers, /*counters=*/nullptr, iree_allocator_system(),
+        &recording));
     IREE_ASSERT_OK(iree_hal_command_buffer_begin(recording));
     IREE_ASSERT_OK(iree_hal_command_buffer_copy_buffer(recording, source,
                                                        target, &region, 0));
@@ -197,7 +200,8 @@ class PublicationTest
   void Dispatch(uint32_t position,
                 iree_hal_amd_gpu_pm4_dispatch_request_t request,
                 iree_hal_amd_gpu_pm4_publication_result_t expected =
-                    IREE_HAL_AMD_GPU_PM4_PUBLICATION_FINISHED) {
+                    IREE_HAL_AMD_GPU_PM4_PUBLICATION_FINISHED,
+                iree_hal_amd_gpu_profile_operation_t* profile = nullptr) {
     auto config = iree_hal_make_static_dispatch_config(1, 1, 1);
     config.workgroup_count_ref = request.parameters;
     IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_dispatch_prepare(
@@ -205,6 +209,7 @@ class PublicationTest
         request.bindings.count, request.flags, &request.launch));
     const iree_hal_amd_gpu_pm4_dispatch_publication_t publication = {
         .dispatch = &request,
+        .profile = profile,
     };
     std::vector<uint64_t> addresses(request.bindings.count);
     iree_hal_amd_gpu_pm4_submission_t* submission = nullptr;
@@ -651,6 +656,149 @@ TEST_P(PublicationTest, PrivateIndirectWritesReleaseEvenWithEmptyBarriers) {
   iree_hal_amd_gpu_kernarg_layout_free(layout);
 }
 
+// Counter sequences that each consist of one NOP carrying the sequence and the
+// address it would use.
+const amdf_gpu_profiling_api_t* NopCounterApi() {
+  static const amdf_gpu_profiling_api_t api = [] {
+    amdf_gpu_profiling_api_t value = {};
+    value.counter_layout_encode = [](const amdf_gpu_counter_layout_t*,
+                                     amdf_gpu_counter_sequence_t sequence,
+                                     uint64_t address, uint32_t,
+                                     uint32_t* out_words) -> amdf_status_t {
+      out_words[0] = 0xC0021000;
+      out_words[1] = sequence;
+      out_words[2] = static_cast<uint32_t>(address);
+      out_words[3] = static_cast<uint32_t>(address >> 32);
+      return AMDF_STATUS_OK;
+    };
+    value.counter_layout_query_relocations =
+        [](const amdf_gpu_counter_layout_t*, amdf_gpu_counter_sequence_t,
+           uint32_t,
+           amdf_gpu_counter_relocation_t* out_relocations) -> amdf_status_t {
+      out_relocations[0] = {2, 0};
+      return AMDF_STATUS_OK;
+    };
+    return value;
+  }();
+  return &api;
+}
+
+TEST_P(PublicationTest, CounterIntervalEnclosesTheDispatchAndItsTimes) {
+  const iree_hal_amd_gpu_metadata_kernel_t metadata = {};
+  iree_hal_amd_gpu_kernarg_layout_t layout = {};
+  iree_hal_amd_gpu_pm4_function_t function = {
+      .base = {.metadata = &metadata, .kernarg = &layout},
+      .launch = programs_.blit,
+  };
+  const iree_hal_amd_gpu_pm4_dispatch_request_t request = {
+      .function = &function,
+  };
+  amdf_gpu_counter_layout_t counters = {};
+  counters.value_count = 1;
+  counters.state_byte_length = 16;
+  counters.sample_byte_length = 16;
+  counters.address_alignment = 8;
+  for (auto& sequence : counters.sequences) {
+    sequence = {4, 1};
+  }
+  counters.sequences[AMDF_GPU_COUNTER_SEQUENCE_STOP].relocation_count = 0;
+  iree_hal_amd_gpu_pm4_capture_program_t* program = nullptr;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_create(
+      NopCounterApi(), &counters, 0x90000, iree_allocator_system(), &program));
+  queue_.sampling = program;
+  iree::hal::cts::TestProfileSink sink;
+  iree::hal::cts::TestProfileSinkInitialize(&sink);
+  const iree_hal_device_profiling_options_t options = {
+      .data_families = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS,
+      .sink = iree::hal::cts::TestProfileSinkAsBase(&sink),
+  };
+  IREE_ASSERT_OK(
+      iree_hal_amd_gpu_profile_begin(&options, 1, 1, 0, /*counters=*/nullptr,
+                                     iree_allocator_system(), &queue_.profile));
+
+  // Stale memory that would pass for complete results.
+  alignas(16) std::array<uint32_t, 64> results;
+  results.fill(program->signature);
+  iree_hal_amd_gpu_byte_storage_t storage = {};
+  storage.memory.contents =
+      iree_make_byte_span(results.data(), sizeof(results));
+  storage.address = 0x80000;
+  iree_hal_amd_gpu_byte_storage_pool_t samples = {.current = &storage};
+  queue_.samples = &samples;
+  storage.capacity = sizeof(results);
+
+  iree_hal_amd_gpu_profile_operation_t operation = {};
+  iree_hal_amd_gpu_profile_operation_initialize(
+      queue_.profile, 0, IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_DISPATCH, 0, 0, 1,
+      &operation);
+  operation.completion.count = 1;
+  operation.completion.sample_stride =
+      sizeof(iree_hal_amd_gpu_profile_sample_t);
+  operation.sampled_count = 1;
+  for (uint32_t i = 0; i < 3; ++i) {
+    SCOPED_TRACE(i);
+    if (i == 2) {
+      // The queue decided not to measure this one.
+      operation.sampled_count = 0;
+    }
+    const uint64_t begin = storage.end;
+    ASSERT_NO_FATAL_FAILURE(Dispatch(
+        i, request, IREE_HAL_AMD_GPU_PM4_PUBLICATION_FINISHED, &operation));
+    const uint64_t address = storage.address + begin;
+    const uint64_t result = address + sizeof(iree_hal_amd_gpu_profile_sample_t);
+    // Collect the sequences, the clock reads and the dispatch in ring order.
+    std::vector<std::pair<uint32_t, uint64_t>> events;
+    constexpr uint32_t kClock = 100, kLaunch = 101;
+    while (inspected_ < doorbell_) {
+      const uint32_t* packet = words_.data() + inspected_;
+      const uint32_t opcode = (packet[0] >> 8) & 255;
+      const uint32_t count = 2 + ((packet[0] >> 16) & 0x3FFF);
+      ASSERT_LE(count, doorbell_ - inspected_);
+      if (opcode == 0x10 && count == 4) {
+        events.emplace_back(packet[1], packet[2] | (uint64_t(packet[3]) << 32));
+      } else if (opcode == kDispatch) {
+        events.emplace_back(kLaunch, 0);
+      } else if (opcode == 0x40) {
+        const uint64_t target = packet[4] | (uint64_t(packet[5]) << 32);
+        if (target == address || target == address + 8) {
+          events.emplace_back(kClock, target);
+        }
+      }
+      inspected_ += count;
+    }
+    const uint64_t state = result + 32;
+    if (i < 2) {
+      EXPECT_EQ(events,
+                (std::vector<std::pair<uint32_t, uint64_t>>{
+                    {AMDF_GPU_COUNTER_SEQUENCE_START, state},
+                    {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN, state + 16},
+                    {kClock, address},
+                    {kLaunch, 0},
+                    {kClock, address + 8},
+                    {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END, state + 32},
+                    {AMDF_GPU_COUNTER_SEQUENCE_STOP, 0}}));
+      EXPECT_EQ(storage.end, begin + program->result_length +
+                                 sizeof(iree_hal_amd_gpu_profile_sample_t));
+      uint64_t value = 0;
+      bool contended = false;
+      IREE_EXPECT_STATUS_IS(
+          IREE_STATUS_DATA_LOSS,
+          iree_hal_amd_gpu_pm4_capture_program_decode(
+              program, storage.memory.contents.data + result - storage.address,
+              &value, &contended));
+    } else {
+      EXPECT_EQ(events,
+                (std::vector<std::pair<uint32_t, uint64_t>>{
+                    {kClock, address}, {kLaunch, 0}, {kClock, address + 8}}));
+    }
+    Retire(i);
+    EXPECT_EQ(iree_atomic_load(&samples.consumed, iree_memory_order_acquire),
+              storage.end);
+  }
+  IREE_EXPECT_OK(iree_hal_amd_gpu_profile_end(queue_.profile));
+  iree_hal_amd_gpu_pm4_capture_program_free(program);
+}
+
 TEST_P(PublicationTest, InlineTimestampReleasesItsPrivateDrainWord) {
   ASSERT_NO_FATAL_FAILURE(
       PrepareBuffer(8, IREE_HAL_BUFFER_USAGE_TRANSFER_TARGET));
@@ -664,7 +812,7 @@ TEST_P(PublicationTest, InlineTimestampReleasesItsPrivateDrainWord) {
     IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_command_buffer_create(
         &family_, &programs_, IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
         IREE_HAL_COMMAND_CATEGORY_ANY, 0, 65536, 0, &queue_.options.barriers,
-        iree_allocator_system(), &recording));
+        /*counters=*/nullptr, iree_allocator_system(), &recording));
     IREE_ASSERT_OK(iree_hal_command_buffer_begin(recording));
     if (i == 0) {
       // A barrier-only invocation fits even when the backing cannot hold a
@@ -842,7 +990,7 @@ TEST_P(PublicationTest, OnlyTheFinalReleaseCanMoveToCompletion) {
     IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_command_buffer_create(
         &family_, &programs_, IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
         IREE_HAL_COMMAND_CATEGORY_ANY, 0, 65536, 0, &queue_.options.barriers,
-        iree_allocator_system(), &recording));
+        /*counters=*/nullptr, iree_allocator_system(), &recording));
     IREE_ASSERT_OK(iree_hal_command_buffer_begin(recording));
     iree_hal_barrier_t barrier = {
         .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,

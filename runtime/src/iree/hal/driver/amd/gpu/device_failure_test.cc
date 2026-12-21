@@ -642,7 +642,8 @@ TEST_F(DeviceFailureTest, NativeRemovalFailureStillJoinsHostCallbacks) {
   };
   iree_hal_amd_gpu_profile_t* profile = nullptr;
   IREE_ASSERT_OK(iree_hal_amd_gpu_profile_begin(
-      &options, 1, queues_.size(), 0, iree_allocator_system(), &profile));
+      &options, 1, queues_.size(), 0, /*counters=*/nullptr,
+      iree_allocator_system(), &profile));
   IREE_ASSERT_OK(
       iree_hal_amd_gpu_queue_membership_set_profile(&membership_, profile));
   iree_hal_amd_gpu_profile_operation_t operation;

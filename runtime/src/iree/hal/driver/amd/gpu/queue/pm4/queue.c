@@ -10,6 +10,7 @@
 #include "iree/base/cpu_data.h"
 #include "iree/base/internal/math.h"
 #include "iree/base/threading/mutex.h"
+#include "iree/hal/driver/amd/gpu/capture.h"
 #include "iree/hal/driver/amd/gpu/dispatch.h"
 #include "iree/hal/driver/amd/gpu/executable.h"
 #include "iree/hal/driver/amd/gpu/queue/blit.h"
@@ -20,6 +21,7 @@
 #include "iree/hal/driver/amd/gpu/queue/file_transfer.h"
 #include "iree/hal/driver/amd/gpu/queue/host_call.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/backing.h"
+#include "iree/hal/driver/amd/gpu/queue/pm4/capture.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/command_buffer.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/commands.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/dispatch.h"
@@ -34,6 +36,7 @@
 #include "iree/hal/driver/amd/gpu/queue/transfer.h"
 #include "iree/hal/driver/amd/gpu/queue/user_queue.h"
 #include "iree/hal/driver/amd/status.h"
+#include "iree/hal/utils/counter_profile.h"
 #include "iree/hal/utils/host_wait.h"
 
 typedef enum iree_hal_amd_gpu_pm4_wait_kind_e {
@@ -215,6 +218,42 @@ static iree_status_t iree_hal_amd_gpu_pm4_check_failure(
              : iree_make_status(code, "GPU sanitizer failure");
 }
 
+// Returns how many command words one direct publication has for its waits and
+// for counter sequences. A body must fit strictly inside half the ring. This
+// sets aside a bounded launch plus 96 words for barriers, signal, retirement,
+// notification and alignment.
+static uint32_t iree_hal_amd_gpu_pm4_variable_word_budget(
+    const iree_hal_amd_gpu_pm4_queue_t* queue) {
+  return iree_min(queue->producer.ring.capacity / 2, 16384u) -
+         (IREE_HAL_AMD_GPU_PM4_DISPATCH_MAX_WORDS + 96);
+}
+
+// Returns the counter sequence words a direct dispatch adds to its publication.
+static uint32_t iree_hal_amd_gpu_pm4_operation_sampling_words(
+    const iree_hal_amd_gpu_pm4_queue_t* queue,
+    const iree_hal_amd_gpu_profile_operation_t* operation) {
+  return iree_hal_amd_gpu_pm4_sampling_word_count(
+      operation && operation->sampled_count ? queue->sampling : NULL);
+}
+
+// Plans the counter results of an operation that executes |count| intervals,
+// or records why it runs unmeasured. |omission| gives a reason known to the
+// caller. Consumes session samples, so call it once per accepted operation.
+static void iree_hal_amd_gpu_pm4_prepare_captures(
+    iree_hal_amd_gpu_pm4_queue_t* queue, uint32_t count,
+    iree_hal_profile_collection_reasons_t omission,
+    iree_hal_amd_gpu_profile_operation_t* operation) {
+  if (!queue->sampling || !count) {
+    return;
+  }
+  if (!omission) {
+    operation->sampled_count = iree_hal_counter_profile_reserve(
+        iree_hal_amd_gpu_profile_counters(queue->profile), count);
+    omission = IREE_HAL_PROFILE_COLLECTION_REASON_LIMIT;
+  }
+  operation->capture_omission = (uint16_t)omission;
+}
+
 static iree_status_t iree_hal_amd_gpu_pm4_configure_profile(
     iree_hal_amd_gpu_pm4_queue_t* queue, iree_hal_amd_gpu_profile_t* profile) {
   if (iree_hal_amd_gpu_pm4_queue_is_closed(&queue->base)) {
@@ -224,12 +263,26 @@ static iree_status_t iree_hal_amd_gpu_pm4_configure_profile(
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_profile_register_queue(
       profile, queue->options.queue_ordinal));
   const bool enabled = iree_hal_amd_gpu_profile_timestamps_dispatches(profile);
+  iree_hal_counter_profile_t* counters =
+      iree_hal_amd_gpu_profile_counters(profile);
+  const iree_hal_amd_gpu_pm4_capture_program_t* sampling =
+      counters ? iree_hal_amd_gpu_capture_set_program(
+                     iree_hal_counter_profile_capture_set(counters))
+               : NULL;
   if (enabled && !queue->samples) {
+    // Room for timestamps of a full ring, and for some counter results so that
+    // direct dispatches do not have to wait for each other's.
+    enum { IREE_HAL_AMD_GPU_PM4_INITIAL_RESULT_COUNT = 64 };
+    const uint64_t capacity =
+        (uint64_t)queue->options.retirement_capacity *
+            sizeof(iree_hal_amd_gpu_profile_sample_t) +
+        (sampling ? (uint64_t)sampling->result_length *
+                        IREE_HAL_AMD_GPU_PM4_INITIAL_RESULT_COUNT
+                  : 0);
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_byte_storage_pool_allocate(
         queue->context, queue->options.memory,
-        (uint64_t)queue->options.retirement_capacity *
-            sizeof(iree_hal_amd_gpu_profile_sample_t),
-        queue->host_allocator, &queue->samples));
+        iree_math_round_up_to_pow2_u64(capacity), queue->host_allocator,
+        &queue->samples));
   }
   if (!enabled) {
     iree_hal_amd_gpu_byte_storage_pool_free(
@@ -237,6 +290,7 @@ static iree_status_t iree_hal_amd_gpu_pm4_configure_profile(
     queue->samples = NULL;
   }
   queue->profile = profile;
+  queue->sampling = sampling;
   queue->file_executor.profile = profile;
   return iree_ok_status();
 }
@@ -583,15 +637,16 @@ static iree_status_t iree_hal_amd_gpu_pm4_admit(
     return iree_hal_amd_gpu_pm4_admit_failed(queue, submission, out_wait_index,
                                              out_kind);
   }
-  // A bounded direct publication must fit strictly inside half the ring.
-  // Reserve a bounded launch plus 96 words for barriers, signal, retirement,
-  // notification, and alignment. Large fan-in joins use completed host
-  // timelines, leaving command capacity independent of the semaphore list.
-  const uint32_t word_budget =
-      iree_min(queue->producer.ring.capacity / 2, 16384u);
-  const uint32_t reserved_words = IREE_HAL_AMD_GPU_PM4_DISPATCH_MAX_WORDS + 96;
+  // Large fan-in joins use completed host timelines, leaving command capacity
+  // independent of the semaphore list. Recorded counter sequences live outside
+  // the ring; those of a direct dispatch share it with the waits.
+  uint32_t wait_word_budget = iree_hal_amd_gpu_pm4_variable_word_budget(queue);
+  if (submission->entry.kind == IREE_HAL_AMD_GPU_PM4_ENTRY_DISPATCH) {
+    wait_word_budget -= iree_hal_amd_gpu_pm4_operation_sampling_words(
+        queue, iree_hal_amd_gpu_pm4_submission_profile(submission));
+  }
   const bool native_eligible =
-      submission->wait_count <= (word_budget - reserved_words) / 7 &&
+      submission->wait_count <= wait_word_budget / 7 &&
       !(submission->entry.kind == IREE_HAL_AMD_GPU_PM4_ENTRY_TRANSFER &&
         submission->transfer.host_wait_required) &&
       !(submission->entry.kind == IREE_HAL_AMD_GPU_PM4_ENTRY_ALLOCATION &&
@@ -854,9 +909,8 @@ iree_hal_amd_gpu_pm4_process_submission(
     kind = IREE_HAL_AMD_GPU_PM4_ENTRY_GROW_SAMPLES;
     const iree_hal_amd_gpu_profile_operation_t* profile =
         iree_hal_amd_gpu_pm4_submission_profile(submission);
-    capacity =
-        iree_math_round_up_to_pow2_u64((uint64_t)profile->completion.count *
-                                       profile->completion.sample_stride);
+    capacity = iree_math_round_up_to_pow2_u64(
+        iree_hal_amd_gpu_pm4_sample_length(queue, profile));
   } else if (result == IREE_HAL_AMD_GPU_PM4_PUBLICATION_GROW_PACKETS) {
     kind = IREE_HAL_AMD_GPU_PM4_ENTRY_GROW_PACKETS;
     capacity = (uint64_t)queue->options.retirement_capacity *
@@ -1614,17 +1668,15 @@ static iree_status_t iree_hal_amd_gpu_pm4_submit_dispatch(
         admitted[i] = (iree_hal_amd_gpu_pm4_submission_wait_t){
             .semaphore = waits.semaphores[i], .value = waits.payload_values[i]};
       }
-      const uint32_t word_budget =
-          iree_min(queue->producer.ring.capacity / 2, 16384u);
-      const uint32_t reserved_words =
-          IREE_HAL_AMD_GPU_PM4_DISPATCH_MAX_WORDS + 96;
+      const uint32_t wait_word_budget =
+          iree_hal_amd_gpu_pm4_variable_word_budget(queue) -
+          iree_hal_amd_gpu_pm4_operation_sampling_words(queue, profile);
       uint32_t native_wait_count = 0;
       iree_host_size_t wait_index = 0;
       iree_hal_amd_gpu_pm4_wait_kind_t kind;
       status = iree_hal_amd_gpu_pm4_admit_waits(
-          queue, waits.count, admitted,
-          waits.count <= (word_budget - reserved_words) / 7, &native_wait_count,
-          &wait_index, &kind);
+          queue, waits.count, admitted, waits.count <= wait_word_budget / 7,
+          &native_wait_count, &wait_index, &kind);
       if (!iree_status_is_ok(status)) {
         // Capture the remaining join even when its first failed input was
         // observed inline. Failing the outputs here could precede an earlier
@@ -1764,6 +1816,13 @@ static iree_status_t iree_hal_amd_gpu_pm4_queue_dispatch(
           iree_hal_amd_gpu_profile_timestamps_dispatches(queue->profile)
               ? sizeof(iree_hal_amd_gpu_profile_sample_t)
               : 0;
+      iree_hal_amd_gpu_pm4_prepare_captures(
+          queue, 1,
+          iree_hal_amd_gpu_pm4_sampling_word_count(queue->sampling) >
+                  iree_hal_amd_gpu_pm4_variable_word_budget(queue)
+              ? IREE_HAL_PROFILE_COLLECTION_REASON_CAPACITY
+              : 0,
+          operation);
     }
   }
   const iree_hal_amd_gpu_pm4_dispatch_request_t request = {
@@ -2148,6 +2207,17 @@ static iree_status_t iree_hal_amd_gpu_pm4_queue_execute(
           iree_hal_amd_gpu_profile_timestamps_dispatches(queue->profile)
               ? sizeof(iree_hal_amd_gpu_profile_sample_t)
               : 0;
+      // A recording of another session can count something else.
+      const iree_hal_amd_gpu_pm4_sampling_t* recorded =
+          &submission->execute.program->sampling;
+      iree_hal_amd_gpu_pm4_prepare_captures(
+          queue, recorded->count,
+          queue->sampling &&
+                  (recorded->signature != queue->sampling->signature ||
+                   recorded->result_length != queue->sampling->result_length)
+              ? IREE_HAL_PROFILE_COLLECTION_REASON_RECORDING
+              : 0,
+          operation);
     }
   }
   iree_hal_amd_gpu_pm4_submit(queue, submission);

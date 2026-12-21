@@ -48,6 +48,7 @@
 #include "iree/hal/driver/amd/gpu/queue/transfer_memory.h"
 #include "iree/hal/driver/amd/gpu/target/selection.h"
 #include "iree/hal/driver/amd/status.h"
+#include "iree/hal/utils/counter_profile.h"
 #include "iree/hal/utils/device_spec_builder.h"
 #include "iree/hal/utils/file_registry.h"
 
@@ -1822,6 +1823,7 @@ static iree_status_t iree_hal_amd_gpu_device_create_command_buffer(
       (uint32_t)
           device->context->target_info.compute.local_data_share_byte_length,
       device->scratch.profile.maximum_wave_byte_length, &profile,
+      iree_hal_amd_gpu_profile_counters(device->profile),
       device->host_allocator, out_command_buffer);
 }
 
@@ -1883,19 +1885,34 @@ static iree_status_t iree_hal_amd_gpu_device_profiling_begin(
     }
   }
   amdf_observation_clock_info_t clock = {0};
-  if (options->data_families & IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS) {
+  if (options->data_families &
+      (IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
+       IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES)) {
     IREE_RETURN_IF_ERROR(IREE_HAL_AMD_STATUS_FROM_AMDF(
         device->context->gpu->device_query_queue_clock_info(
             device->context->device,
             device->memory.families[0].queue_family_ordinal, &clock),
         "device_query_queue_clock_info"));
   }
+  iree_hal_counter_profile_t* counters = NULL;
+  if (iree_hal_device_profiling_options_requests_counter_samples(options)) {
+    const iree_hal_counter_profile_params_t params = {
+        .options = options,
+        .queue_family = &device->family.base,
+        .physical_device_ordinal = 0,
+        .detects_contention = true,
+    };
+    IREE_RETURN_IF_ERROR(iree_hal_counter_profile_create(
+        &params, device->host_allocator, &counters));
+  }
   iree_hal_amd_gpu_profile_t* profile = NULL;
-  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_profile_begin(
-      options, session_id, device->queue_count, clock.frequency_hz,
-      device->host_allocator, &profile));
-  iree_status_t status = iree_hal_amd_gpu_queue_membership_set_profile(
-      &device->membership, profile);
+  iree_status_t status = iree_hal_amd_gpu_profile_begin(
+      options, session_id, device->queue_count, clock.frequency_hz, counters,
+      device->host_allocator, &profile);
+  iree_hal_counter_profile_release(counters);
+  IREE_RETURN_IF_ERROR(status);
+  status = iree_hal_amd_gpu_queue_membership_set_profile(&device->membership,
+                                                         profile);
   if (iree_status_is_ok(status)) {
     device->profile = profile;
     device->memory.mappings.profile = profile;

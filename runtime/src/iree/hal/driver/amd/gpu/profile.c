@@ -97,6 +97,14 @@ iree_status_t iree_hal_amd_gpu_profile_executable_add_load(
   return status;
 }
 
+// Recorded facts of one dispatch.
+typedef struct iree_hal_amd_gpu_profile_command_t {
+  // Attribution completed by each execution.
+  iree_hal_amd_gpu_profile_dispatch_t dispatch;
+  // Placement of the dispatch's counter result in each execution.
+  iree_hal_amd_gpu_profile_interval_t interval;
+} iree_hal_amd_gpu_profile_command_t;
+
 struct iree_hal_amd_gpu_profile_commands_t {
   // Independent host metadata resource, without resident IB ownership.
   iree_hal_resource_t resource;
@@ -105,11 +113,13 @@ struct iree_hal_amd_gpu_profile_commands_t {
   // Public recording identity, independent of native program placements.
   iree_hal_profile_command_buffer_record_t record;
   // Dense dispatch templates; each owns its executable metadata reference.
-  iree_hal_amd_gpu_profile_dispatch_t* dispatches;
+  iree_hal_amd_gpu_profile_command_t* dispatches;
   // Initialized dispatch templates.
   uint32_t count;
   // Allocated recording-time array capacity.
   uint32_t capacity;
+  // Dispatches with a counter interval, each writing one result.
+  uint32_t interval_count;
   // Last emitted device-local session, accessed only by serialized flush/end.
   iree_hal_profile_session_id_t emitted_session;
 };
@@ -276,7 +286,7 @@ static void iree_hal_amd_gpu_profile_commands_destroy(
   iree_hal_amd_gpu_profile_commands_t* commands = (void*)resource;
   for (uint32_t i = 0; i < commands->count; ++i) {
     iree_hal_amd_gpu_profile_executable_release(
-        commands->dispatches[i].executable);
+        commands->dispatches[i].dispatch.executable);
   }
   iree_allocator_free(commands->host_allocator, commands->dispatches);
   iree_allocator_free(commands->host_allocator, commands);
@@ -309,27 +319,42 @@ void iree_hal_amd_gpu_profile_commands_release(
 }
 iree_status_t iree_hal_amd_gpu_profile_commands_append(
     iree_hal_amd_gpu_profile_commands_t* commands,
-    iree_hal_amd_gpu_profile_dispatch_t dispatch) {
+    iree_hal_amd_gpu_profile_dispatch_t dispatch,
+    iree_hal_amd_gpu_profile_interval_t interval) {
   if (commands->count == commands->capacity) {
     const uint64_t capacity =
         commands->capacity ? (uint64_t)commands->capacity * 2 : 16;
-    if (capacity > UINT32_MAX / sizeof(dispatch)) {
+    if (capacity > UINT32_MAX / sizeof(commands->dispatches[0])) {
       return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
                               "GPU profile command metadata exceeds 4 GiB");
     }
     IREE_RETURN_IF_ERROR(iree_allocator_realloc(
-        commands->host_allocator, (iree_host_size_t)capacity * sizeof(dispatch),
+        commands->host_allocator,
+        (iree_host_size_t)capacity * sizeof(commands->dispatches[0]),
         (void**)&commands->dispatches));
     commands->capacity = (uint32_t)capacity;
   }
   iree_hal_amd_gpu_profile_executable_retain(dispatch.executable);
-  commands->dispatches[commands->count++] = dispatch;
+  commands->dispatches[commands->count++] =
+      (iree_hal_amd_gpu_profile_command_t){dispatch, interval};
+  commands->interval_count += interval.omission == 0;
   return iree_ok_status();
 }
 uint32_t iree_hal_amd_gpu_profile_commands_count(
     const iree_hal_amd_gpu_profile_commands_t* commands) {
   return commands ? commands->count : 0;
 }
+
+// Families that need attribution for every selected dispatch.
+#define IREE_HAL_AMD_GPU_PROFILE_DISPATCH_FAMILIES  \
+  (IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS | \
+   IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES | \
+   IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA)
+
+// Families that need the time of every selected dispatch.
+#define IREE_HAL_AMD_GPU_PROFILE_TIMESTAMP_FAMILIES \
+  (IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS | \
+   IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES)
 
 // Each queue retains this many public operations between explicit flushes.
 #define IREE_HAL_AMD_GPU_PROFILE_CAPACITY 4096
@@ -375,6 +400,8 @@ struct iree_hal_amd_gpu_profile_t {
   iree_hal_device_profiling_data_families_t families;
   // Immutable predicates; the optional pattern lives in trailing storage.
   iree_hal_profile_capture_filter_t filter;
+  // Retained counter sampling, or NULL when the session has none.
+  iree_hal_counter_profile_t* counters;
   // Stable directory for the device's bounded native coordinates. Only actual
   // participants allocate rings; ordinary devices allocate no profiling state.
   iree_hal_amd_gpu_profile_stream_t* streams[256];
@@ -406,6 +433,11 @@ static void iree_hal_amd_gpu_profile_free(iree_hal_amd_gpu_profile_t* profile) {
     }
   }
   iree_slim_mutex_deinitialize(&profile->streams_mutex);
+  if (profile->counters) {
+    // Recordings can still retain the sampling object, but not the clocks.
+    iree_hal_counter_profile_end(profile->counters);
+    iree_hal_counter_profile_release(profile->counters);
+  }
   iree_hal_profile_sink_release(profile->sink);
   iree_allocator_free(profile->host_allocator, profile);
 }
@@ -611,8 +643,8 @@ iree_status_t iree_hal_amd_gpu_profile_register_queue(
 iree_status_t iree_hal_amd_gpu_profile_begin(
     const iree_hal_device_profiling_options_t* options,
     iree_hal_profile_session_id_t session_id, uint32_t queue_count,
-    uint64_t timestamp_frequency_hz, iree_allocator_t host_allocator,
-    iree_hal_amd_gpu_profile_t** out_profile) {
+    uint64_t timestamp_frequency_hz, iree_hal_counter_profile_t* counters,
+    iree_allocator_t host_allocator, iree_hal_amd_gpu_profile_t** out_profile) {
   *out_profile = NULL;
   iree_hal_device_profiling_data_families_t families = options->data_families;
   if (!families &&
@@ -623,21 +655,23 @@ iree_status_t iree_hal_amd_gpu_profile_begin(
   if (!families) {
     return iree_ok_status();
   }
-  const uint64_t supported = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS |
-                             IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
-                             IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA;
+  const uint64_t supported =
+      IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS |
+      IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
+      IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA |
+      (counters ? IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES : 0);
   if (families & ~supported) {
     return iree_make_status(
         IREE_STATUS_UNIMPLEMENTED,
         "unsupported GPU profiling data families 0x%" PRIx64,
         families & ~supported);
   }
-  if (options->counter_set_count) {
+  if (options->counter_set_count && !counters) {
     return iree_make_status(
         IREE_STATUS_UNIMPLEMENTED,
-        "GPU queue profiling does not support hardware counters");
+        "GPU queue profiling reads counters only as counter samples");
   }
-  if ((families & IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS) &&
+  if ((families & IREE_HAL_AMD_GPU_PROFILE_TIMESTAMP_FAMILIES) &&
       !timestamp_frequency_hz) {
     return iree_make_status(
         IREE_STATUS_UNIMPLEMENTED,
@@ -650,10 +684,8 @@ iree_status_t iree_hal_amd_gpu_profile_begin(
                             "GPU profiling stream capacity overflows");
   }
   const iree_host_size_t dispatch_count =
-      (families & (IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
-                   IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA))
-          ? record_count
-          : 0;
+      (families & IREE_HAL_AMD_GPU_PROFILE_DISPATCH_FAMILIES) ? record_count
+                                                              : 0;
   iree_host_size_t size = 0, streams_offset = 0, records_offset = 0;
   iree_host_size_t dispatches_offset = 0, metadata_offset = 0,
                    pattern_offset = 0;
@@ -684,6 +716,10 @@ iree_status_t iree_hal_amd_gpu_profile_begin(
   profile->initial_queue_count = queue_count;
   iree_slim_mutex_initialize(&profile->streams_mutex);
   profile->families = families;
+  if (families & IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES) {
+    profile->counters = counters;
+    iree_hal_counter_profile_retain(counters);
+  }
   profile->filter = options->capture_filter;
   profile->filter.executable_function_pattern = iree_string_view_empty();
   if (pattern.size) {
@@ -769,6 +805,12 @@ iree_status_t iree_hal_amd_gpu_profile_flush(
   memcpy(streams, profile->streams, queue_count * sizeof(*streams));
   iree_slim_mutex_unlock(&profile->streams_mutex);
 
+  // A counter sample follows its dispatch event into the stream. Samples kept
+  // so far therefore refer only to dispatches written below.
+  const uint64_t counter_position =
+      profile->counters ? iree_hal_counter_profile_position(profile->counters)
+                        : 0;
+
   // Metadata precedes every referring event. Commit successful queue records
   // separately so a failed device record can retry without repeating them.
   iree_status_t status = iree_ok_status();
@@ -835,6 +877,10 @@ iree_status_t iree_hal_amd_gpu_profile_flush(
       iree_hal_profile_event_ring_commit_snapshot(&stream->events, &snapshot);
       iree_slim_mutex_unlock(&stream->mutex);
     }
+  }
+  if (iree_status_is_ok(status) && profile->counters) {
+    status = iree_hal_counter_profile_flush(
+        profile->counters, profile->sink, &profile->metadata, counter_position);
   }
   return status;
 }
@@ -912,15 +958,19 @@ void iree_hal_amd_gpu_profile_operation_record(
 
 bool iree_hal_amd_gpu_profile_captures_dispatches(
     const iree_hal_amd_gpu_profile_t* profile) {
-  return profile && (profile->families &
-                     (IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
-                      IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA));
+  return profile &&
+         (profile->families & IREE_HAL_AMD_GPU_PROFILE_DISPATCH_FAMILIES);
 }
 
 bool iree_hal_amd_gpu_profile_timestamps_dispatches(
     const iree_hal_amd_gpu_profile_t* profile) {
   return profile &&
-         (profile->families & IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS);
+         (profile->families & IREE_HAL_AMD_GPU_PROFILE_TIMESTAMP_FAMILIES);
+}
+
+iree_hal_counter_profile_t* iree_hal_amd_gpu_profile_counters(
+    const iree_hal_amd_gpu_profile_t* profile) {
+  return profile ? profile->counters : NULL;
 }
 
 bool iree_hal_amd_gpu_profile_captures_commands(
@@ -957,6 +1007,84 @@ bool iree_hal_amd_gpu_profile_captures_dispatch(
                                          filter->executable_function_pattern));
 }
 
+static_assert(IREE_HAL_PROFILE_COLLECTION_REASON_BUSY <= UINT16_MAX,
+              "operations keep collection reasons in 16 bits");
+
+uint32_t iree_hal_amd_gpu_profile_capture_count(
+    const iree_hal_amd_gpu_profile_operation_t* operation) {
+  if (!operation->sampled_count) {
+    return 0;
+  }
+  return operation->commands ? operation->commands->interval_count : 1;
+}
+
+uint64_t iree_hal_amd_gpu_profile_storage_length(
+    const iree_hal_amd_gpu_profile_operation_t* operation,
+    uint32_t result_length) {
+  const uint32_t count = iree_hal_amd_gpu_profile_capture_count(operation);
+  return count ? iree_hal_amd_gpu_profile_captures_offset(operation) +
+                     (uint64_t)count * result_length
+               : (uint64_t)operation->completion.count *
+                     operation->completion.sample_stride;
+}
+
+// Accounts for one selected dispatch in the session's counter samples. |event|
+// is the dispatch's record, or NULL if the stream had no room for it.
+static void iree_hal_amd_gpu_profile_complete_capture(
+    iree_hal_amd_gpu_profile_t* profile,
+    const iree_hal_amd_gpu_profile_operation_t* operation,
+    iree_hal_amd_gpu_profile_interval_t interval,
+    const iree_hal_profile_dispatch_event_t* event) {
+  if (interval.omission || !operation->sampled_count) {
+    iree_hal_counter_profile_skip(
+        profile->counters,
+        interval.omission ? interval.omission : operation->capture_omission, 1);
+    return;
+  }
+  if (interval.index >= operation->sampled_count) {
+    iree_hal_counter_profile_lose(profile->counters,
+                                  IREE_HAL_PROFILE_COLLECTION_REASON_LIMIT, 1);
+    return;
+  }
+  if (!event) {
+    // Without the dispatch's metadata the sample could not be attributed.
+    iree_hal_counter_profile_lose(
+        profile->counters, IREE_HAL_PROFILE_COLLECTION_REASON_CAPACITY, 1);
+    return;
+  }
+  iree_hal_profile_counter_sample_record_t sample =
+      iree_hal_profile_counter_sample_record_default();
+  sample.scope = IREE_HAL_PROFILE_COUNTER_SAMPLE_SCOPE_DISPATCH;
+  sample.flags = IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_DEVICE_TICK_RANGE;
+  if (profile->families & IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS) {
+    sample.flags |= IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_DISPATCH_EVENT;
+    sample.dispatch_event_id = event->event_id;
+  }
+  if (event->flags & IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_COMMAND_BUFFER) {
+    sample.flags |= IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_COMMAND_OPERATION;
+    sample.command_buffer_id = event->command_buffer_id;
+    sample.command_index = event->command_index;
+  }
+  sample.submission_id = event->submission_id;
+  sample.executable_id = event->executable_id;
+  sample.function_ordinal = event->function_ordinal;
+  sample.queue_ordinal = operation->event.queue_ordinal;
+  sample.stream_id = operation->event.stream_id;
+  sample.start_tick = event->start_tick;
+  sample.end_tick = event->end_tick;
+  const iree_host_size_t result_length =
+      (iree_host_size_t)iree_hal_capture_set_info(
+          iree_hal_counter_profile_capture_set(profile->counters))
+          ->result_length;
+  iree_hal_counter_profile_deliver(
+      profile->counters, &sample,
+      iree_make_const_byte_span(
+          (const uint8_t*)operation->completion.samples +
+              iree_hal_amd_gpu_profile_captures_offset(operation) +
+              interval.index * result_length,
+          result_length));
+}
+
 void iree_hal_amd_gpu_profile_operation_complete(
     iree_hal_amd_gpu_profile_t* profile,
     const iree_hal_amd_gpu_profile_operation_t* operation,
@@ -970,10 +1098,15 @@ void iree_hal_amd_gpu_profile_operation_complete(
   // copies its sample before invocation storage can return to the producer.
   iree_slim_mutex_lock(&stream->mutex);
   for (uint32_t i = 0; i < completion->count; ++i) {
-    const iree_hal_amd_gpu_profile_dispatch_t* dispatch =
+    const iree_hal_amd_gpu_profile_command_t* command =
         operation->commands
             ? &operation->commands->dispatches[completion->first + i]
-            : &operation->dispatch;
+            : NULL;
+    const iree_hal_amd_gpu_profile_dispatch_t* dispatch =
+        command ? &command->dispatch : &operation->dispatch;
+    // A direct dispatch has the only interval of its operation.
+    const iree_hal_amd_gpu_profile_interval_t interval =
+        command ? command->interval : (iree_hal_amd_gpu_profile_interval_t){0};
     // Direct dispatch selection precedes sample reservation. Recorded commands
     // retain one native sample layout and select during this existing walk.
     if (operation->commands && profile->filter.flags) {
@@ -993,6 +1126,10 @@ void iree_hal_amd_gpu_profile_operation_complete(
     uint64_t position = 0, event_id = 0;
     if (!iree_hal_profile_event_ring_try_append(&stream->dispatches, &position,
                                                 &event_id)) {
+      if (profile->counters) {
+        iree_hal_amd_gpu_profile_complete_capture(profile, operation, interval,
+                                                  NULL);
+      }
       continue;
     }
     iree_hal_profile_dispatch_event_t* event =
@@ -1016,6 +1153,10 @@ void iree_hal_amd_gpu_profile_operation_complete(
       iree_hal_amd_gpu_profile_commands_retain(operation->commands);
     } else {
       iree_hal_amd_gpu_profile_executable_retain(dispatch->executable);
+    }
+    if (profile->counters) {
+      iree_hal_amd_gpu_profile_complete_capture(profile, operation, interval,
+                                                event);
     }
   }
   iree_slim_mutex_unlock(&stream->mutex);

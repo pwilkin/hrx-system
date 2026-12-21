@@ -61,7 +61,8 @@ TEST(AqlProfileTest, TimestampConfigurationExcludesScratchTrim) {
   };
   iree_hal_amd_gpu_profile_t* profile = nullptr;
   IREE_ASSERT_OK(iree_hal_amd_gpu_profile_begin(
-      &options, 1, 1, 1000000, iree_allocator_system(), &profile));
+      &options, 1, 1, 1000000, /*counters=*/nullptr, iree_allocator_system(),
+      &profile));
   queue.profile = profile;
   iree_status_t status = iree_ok_status();
   ASSERT_TRUE(iree_hal_amd_gpu_aql_queue_try_set_profile(&queue.base, nullptr,

@@ -143,6 +143,7 @@ iree_runtime_cc_library(
         "//runtime/src/iree/hal/driver/amd/gpu/queue/sdma:queue",
         "//runtime/src/iree/hal/driver/amd/gpu/target:identity",
         "//runtime/src/iree/hal/driver/amd/gpu/target:selection",
+        "//runtime/src/iree/hal/utils:counter_profile",
         "//runtime/src/iree/hal/utils:device_spec_builder",
         "//runtime/src/iree/hal/utils:files",
     ],
@@ -567,6 +568,7 @@ iree_runtime_cc_library(
         "//runtime/src/iree/base/threading",
         "//runtime/src/iree/hal",
         "//runtime/src/iree/hal/driver/amd/gpu/image",
+        "//runtime/src/iree/hal/utils:counter_profile",
         "//runtime/src/iree/hal/utils:profile_event_ring",
     ],
 )
@@ -578,6 +580,7 @@ iree_runtime_cc_test(
         ":profile",
         "//runtime/src/iree/base",
         "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/utils:counter_profile",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
     ],
