@@ -672,7 +672,8 @@ IREE_API_EXPORT iree_status_t iree_hal_command_buffer_timestamp(
 // starts afterwards. This removes overlap that the commands would otherwise
 // have. It orders execution only: the caller still records the barriers its own
 // memory accesses need. Commands an implementation generates to carry out the
-// enclosed transfers count as part of the interval.
+// enclosed ones, such as a shader that performs a copy, count as part of the
+// interval.
 //
 // Intervals do not nest, and each begins and ends in the same command buffer.
 // One command buffer may contain several intervals of the same or different

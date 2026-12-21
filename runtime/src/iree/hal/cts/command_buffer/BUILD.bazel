@@ -160,6 +160,17 @@ iree_runtime_cc_library(
 )
 
 iree_runtime_cc_library(
+    name = "capture_test",
+    testonly = True,
+    srcs = ["capture_test.cc"],
+    deps = [
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/cts/util:test_base",
+    ],
+    alwayslink = True,
+)
+
+iree_runtime_cc_library(
     name = "timestamp_test",
     testonly = True,
     srcs = ["timestamp_test.cc"],
@@ -216,6 +227,7 @@ iree_runtime_cc_library(
     name = "all_dispatch_tests",
     testonly = True,
     deps = [
+        ":capture_test",
         ":dispatch_constants_bindings_test",
         ":dispatch_constants_test",
         ":dispatch_indirect_parameters_test",
