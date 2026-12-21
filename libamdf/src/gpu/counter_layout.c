@@ -9,6 +9,8 @@
 #include <stddef.h>
 #include <string.h>
 
+#include "libamdf/src/gpu/profiling_packets.h"
+
 enum {
   // SQG has eight 64-bit counters with consecutive selects.
   AMDF_GPU_COUNTER_ENGINE_SLOT_COUNT = 8,
@@ -17,13 +19,6 @@ enum {
   AMDF_GPU_COUNTER_PROCESSOR_SLOT_COUNT = 4,
   // Registers START copies before its first write.
   AMDF_GPU_COUNTER_STATE_WORD_COUNT = 3,
-
-  // Packet lengths in DWORDs.
-  AMDF_GPU_COUNTER_FLUSH_WORDS = 2,
-  AMDF_GPU_COUNTER_REGISTER_WORDS = 3,
-  AMDF_GPU_COUNTER_COPY_WORDS = 6,
-  // A copy ends with its destination address pair.
-  AMDF_GPU_COUNTER_COPY_ADDRESS_WORD = AMDF_GPU_COUNTER_COPY_WORDS - 2,
 };
 
 // Event numbers of one generation in catalog order.
@@ -96,8 +91,6 @@ static const amdf_gpu_counter_event_t
 // Register byte addresses and control values. GFX11.0, GFX11.5 and GFX12.0
 // share every address and field layout used here.
 enum {
-  // GRBM_GFX_INDEX and its full-broadcast value.
-  AMDF_GPU_COUNTER_GRAPHICS_INDEX = 0x30800,
   // CP_PERFMON_CNTL.
   AMDF_GPU_COUNTER_CONTROL = 0x36020,
   // SQ_PERFCOUNTER0_SELECT; usable select 2k is 8k above.
@@ -139,7 +132,6 @@ enum {
   // Only the last value is kept.
   AMDF_GPU_COUNTER_SYNCHRONIZATION_READS = 8,
 };
-#define AMDF_GPU_COUNTER_BROADCAST UINT32_C(0xe0000000)
 #define AMDF_GPU_COUNTER_ENGINE_INDEX(engine) \
   (((engine) << 16) | UINT32_C(0x60000000))
 
@@ -363,31 +355,32 @@ amdf_status_t amdf_gpu_counter_layout_initialize(
       processor_slot_count * layout.processor_count;
   const amdf_gpu_counter_sequence_info_t sample = {
       .word_count =
-          2 * AMDF_GPU_COUNTER_FLUSH_WORDS +
-          2 * AMDF_GPU_COUNTER_REGISTER_WORDS +
-          synchronized_engine_count * 2 * AMDF_GPU_COUNTER_REGISTER_WORDS +
+          2 * AMDF_GPU_PROFILING_EVENT_WORDS +
+          2 * AMDF_GPU_PROFILING_REGISTER_WORDS +
+          synchronized_engine_count * 2 * AMDF_GPU_PROFILING_REGISTER_WORDS +
           (engine_slot_count
-               ? layout.shader_engine_count * AMDF_GPU_COUNTER_REGISTER_WORDS
+               ? layout.shader_engine_count * AMDF_GPU_PROFILING_REGISTER_WORDS
                : 0) +
-          layout.processor_count * AMDF_GPU_COUNTER_REGISTER_WORDS +
-          sample_copy_count * AMDF_GPU_COUNTER_COPY_WORDS +
-          AMDF_GPU_COUNTER_REGISTER_WORDS,
+          layout.processor_count * AMDF_GPU_PROFILING_REGISTER_WORDS +
+          sample_copy_count * AMDF_GPU_PROFILING_COPY_WORDS +
+          AMDF_GPU_PROFILING_REGISTER_WORDS,
       .relocation_count = sample_copy_count,
   };
   layout.sequences[AMDF_GPU_COUNTER_SEQUENCE_START] =
       (amdf_gpu_counter_sequence_info_t){
           .word_count =
-              2 * AMDF_GPU_COUNTER_FLUSH_WORDS +
-              AMDF_GPU_COUNTER_STATE_WORD_COUNT * AMDF_GPU_COUNTER_COPY_WORDS +
-              (10 + counter_count) * AMDF_GPU_COUNTER_REGISTER_WORDS,
+              2 * AMDF_GPU_PROFILING_EVENT_WORDS +
+              AMDF_GPU_COUNTER_STATE_WORD_COUNT *
+                  AMDF_GPU_PROFILING_COPY_WORDS +
+              (10 + counter_count) * AMDF_GPU_PROFILING_REGISTER_WORDS,
           .relocation_count = AMDF_GPU_COUNTER_STATE_WORD_COUNT,
       };
   layout.sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN] = sample;
   layout.sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END] = sample;
   layout.sequences[AMDF_GPU_COUNTER_SEQUENCE_STOP] =
       (amdf_gpu_counter_sequence_info_t){
-          .word_count = AMDF_GPU_COUNTER_FLUSH_WORDS +
-                        (9 + counter_count) * AMDF_GPU_COUNTER_REGISTER_WORDS,
+          .word_count = AMDF_GPU_PROFILING_EVENT_WORDS +
+                        (9 + counter_count) * AMDF_GPU_PROFILING_REGISTER_WORDS,
       };
   *out_layout = layout;
   return AMDF_STATUS_OK;
@@ -416,64 +409,50 @@ static void amdf_gpu_counter_emit(amdf_gpu_counter_encoder_t* encoder,
   encoder->word_count += count;
 }
 
-// CS_PARTIAL_FLUSH: later packets wait for earlier waves on this queue.
 static void amdf_gpu_counter_emit_flush(amdf_gpu_counter_encoder_t* encoder) {
-  const uint32_t words[AMDF_GPU_COUNTER_FLUSH_WORDS] = {
-      UINT32_C(0xc0004600),
-      UINT32_C(0x80000407),
-  };
-  amdf_gpu_counter_emit(encoder, AMDF_GPU_COUNTER_FLUSH_WORDS, words);
+  uint32_t words[AMDF_GPU_PROFILING_EVENT_WORDS];
+  amdf_gpu_profiling_pack_event(AMDF_GPU_PROFILING_EVENT_COMPUTE_FLUSH, words);
+  amdf_gpu_counter_emit(encoder, AMDF_GPU_PROFILING_EVENT_WORDS, words);
 }
 
-// SET_UCONFIG_REG of one register.
 static void amdf_gpu_counter_emit_register(amdf_gpu_counter_encoder_t* encoder,
                                            uint32_t register_address,
                                            uint32_t value) {
-  const uint32_t words[AMDF_GPU_COUNTER_REGISTER_WORDS] = {
-      UINT32_C(0xc0017900),
-      (register_address - 0x30000) >> 2,
-      value,
-  };
-  amdf_gpu_counter_emit(encoder, AMDF_GPU_COUNTER_REGISTER_WORDS, words);
+  uint32_t words[AMDF_GPU_PROFILING_REGISTER_WORDS];
+  amdf_gpu_profiling_pack_register(register_address, value, words);
+  amdf_gpu_counter_emit(encoder, AMDF_GPU_PROFILING_REGISTER_WORDS, words);
 }
 
 static void amdf_gpu_counter_emit_broadcast(
     amdf_gpu_counter_encoder_t* encoder) {
-  amdf_gpu_counter_emit_register(encoder, AMDF_GPU_COUNTER_GRAPHICS_INDEX,
-                                 AMDF_GPU_COUNTER_BROADCAST);
+  amdf_gpu_counter_emit_register(encoder, AMDF_GPU_PROFILING_GRAPHICS_INDEX,
+                                 AMDF_GPU_PROFILING_BROADCAST);
 }
 
-// SET_SH_REG of COMPUTE_PERFCOUNT_ENABLE for this queue.
 static void amdf_gpu_counter_emit_queue_enable(
     amdf_gpu_counter_encoder_t* encoder, uint32_t enabled) {
-  const uint32_t words[AMDF_GPU_COUNTER_REGISTER_WORDS] = {
-      UINT32_C(0xc0017602),
-      (AMDF_GPU_COUNTER_COMPUTE_ENABLE - 0xb000) >> 2,
-      enabled,
-  };
-  amdf_gpu_counter_emit(encoder, AMDF_GPU_COUNTER_REGISTER_WORDS, words);
+  uint32_t words[AMDF_GPU_PROFILING_REGISTER_WORDS];
+  amdf_gpu_profiling_pack_queue_register(AMDF_GPU_COUNTER_COMPUTE_ENABLE,
+                                         enabled, words);
+  amdf_gpu_counter_emit(encoder, AMDF_GPU_PROFILING_REGISTER_WORDS, words);
 }
 
-// Confirmed 32-bit COPY_DATA from a performance register through TC/L2.
 static void amdf_gpu_counter_emit_copy(amdf_gpu_counter_encoder_t* encoder,
                                        uint32_t register_address,
                                        uint32_t byte_offset) {
-  const uint64_t address = encoder->address + byte_offset;
-  const uint32_t words[AMDF_GPU_COUNTER_COPY_WORDS] = {
-      UINT32_C(0xc0044000),  4u | (2u << 8) | (1u << 20),
-      register_address >> 2, 0,
-      (uint32_t)address,     (uint32_t)(address >> 32),
-  };
+  uint32_t words[AMDF_GPU_PROFILING_COPY_WORDS];
+  amdf_gpu_profiling_pack_copy(register_address, encoder->address + byte_offset,
+                               words);
   if (encoder->relocations != NULL) {
     encoder->relocations[encoder->relocation_count] =
         (amdf_gpu_counter_relocation_t){
             .word_offset =
-                encoder->word_count + AMDF_GPU_COUNTER_COPY_ADDRESS_WORD,
+                encoder->word_count + AMDF_GPU_PROFILING_COPY_ADDRESS_WORD,
             .byte_offset = byte_offset,
         };
   }
   ++encoder->relocation_count;
-  amdf_gpu_counter_emit(encoder, AMDF_GPU_COUNTER_COPY_WORDS, words);
+  amdf_gpu_counter_emit(encoder, AMDF_GPU_PROFILING_COPY_WORDS, words);
 }
 
 static uint32_t amdf_gpu_counter_select_register(
@@ -532,7 +511,7 @@ static void amdf_gpu_counter_emit_sample(
           .synchronizes_samples) {
     const uint32_t value = amdf_gpu_counter_synchronization_value(ending);
     for (uint32_t engine = 0; engine < layout->shader_engine_count; ++engine) {
-      amdf_gpu_counter_emit_register(encoder, AMDF_GPU_COUNTER_GRAPHICS_INDEX,
+      amdf_gpu_counter_emit_register(encoder, AMDF_GPU_PROFILING_GRAPHICS_INDEX,
                                      AMDF_GPU_COUNTER_ENGINE_INDEX(engine));
       amdf_gpu_counter_emit_register(encoder, AMDF_GPU_COUNTER_ENGINE_CONTROL,
                                      value);
@@ -545,7 +524,7 @@ static void amdf_gpu_counter_emit_sample(
   if (amdf_gpu_counter_scope_count(layout,
                                    AMDF_GPU_COUNTER_SCOPE_SHADER_ENGINE)) {
     for (uint32_t engine = 0; engine < layout->shader_engine_count; ++engine) {
-      amdf_gpu_counter_emit_register(encoder, AMDF_GPU_COUNTER_GRAPHICS_INDEX,
+      amdf_gpu_counter_emit_register(encoder, AMDF_GPU_PROFILING_GRAPHICS_INDEX,
                                      AMDF_GPU_COUNTER_ENGINE_INDEX(engine));
       for (uint32_t i = 0; i < layout->counter_count; ++i) {
         const amdf_gpu_counter_selection_t* counter = &layout->counters[i];
@@ -563,7 +542,7 @@ static void amdf_gpu_counter_emit_sample(
   for (uint32_t j = 0; j < layout->processor_count; ++j) {
     const amdf_gpu_counter_processor_t processor = layout->processors[j];
     amdf_gpu_counter_emit_register(
-        encoder, AMDF_GPU_COUNTER_GRAPHICS_INDEX,
+        encoder, AMDF_GPU_PROFILING_GRAPHICS_INDEX,
         ((uint32_t)processor.shader_engine << 16) |
             ((uint32_t)processor.shader_array << 8) |
             ((uint32_t)processor.workgroup_processor << 2));

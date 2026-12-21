@@ -102,6 +102,7 @@ amdf_cts_test_suite(
         "retirement_test.cc",
         "shader_event_test.cc",
         "timestamp_test.cc",
+        "trace_test.cc",
         "wait_test.cc",
         "write_test.cc",
     ],

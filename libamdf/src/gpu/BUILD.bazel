@@ -109,7 +109,26 @@ amdf_cc_library(
     name = "counter_layout",
     srcs = ["counter_layout.c"],
     hdrs = ["counter_layout.h"],
-    deps = ["//libamdf/src/gpu/umd:profiling"],
+    deps = [
+        ":profiling_packets",
+        "//libamdf/src/gpu/umd:profiling",
+    ],
+)
+
+amdf_cc_library(
+    name = "profiling_packets",
+    hdrs = ["profiling_packets.h"],
+)
+
+amdf_cc_library(
+    name = "trace_layout",
+    srcs = ["trace_layout.c"],
+    hdrs = ["trace_layout.h"],
+    deps = [
+        ":counter_layout",
+        ":profiling_packets",
+        "//libamdf/src/gpu/umd:profiling",
+    ],
 )
 
 amdf_cc_library(
@@ -121,6 +140,7 @@ amdf_cc_library(
         ":counter_layout",
         ":device",
         ":endpoint_profile",
+        ":trace_layout",
         "//libamdf/src:allocator",
         "//libamdf/src:device",
         "//libamdf/src:endpoint",
@@ -181,6 +201,17 @@ amdf_cc_test(
     srcs = ["counter_layout_test.cc"],
     deps = [
         ":counter_layout",
+        "//libamdf/src/gpu/umd:profiling",
+        "//third_party:google_test",
+        "//third_party:google_test_main",
+    ],
+)
+
+amdf_cc_test(
+    name = "trace_layout_test",
+    srcs = ["trace_layout_test.cc"],
+    deps = [
+        ":trace_layout",
         "//libamdf/src/gpu/umd:profiling",
         "//third_party:google_test",
         "//third_party:google_test_main",

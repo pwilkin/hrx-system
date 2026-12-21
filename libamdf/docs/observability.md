@@ -48,6 +48,7 @@ reset, and observation-source loss require refreshing device/host relations.
 | GPU PM4 or AQL-carried command-processor clock | Caller-written native timestamp commands and destination storage. `device_query_queue_clock_info` supplies nominal units for the selected queue family. | The command's pipeline stage and explicit dependencies determine what it measures. Result-write completion and the memory edge precede collection. |
 | GPU SDMA clock | Caller-written `TIMESTAMP_GET_GLOBAL` commands around the intended transfer work. The same queue-clock query supplies nominal units. | The caller orders payload release and completion after the ending sample, then acquires the result before reuse. |
 | GPU PM4 hardware counters | GPU profiling extension `device_enumerate_counters` lists the device's counters; `device_query_counter_layout` plans one simultaneous selection. The caller places the encoded START, SAMPLE_BEGIN, SAMPLE_END and STOP sequences and supplies the state record and both samples. | The ending sample retires and becomes host visible before `counter_layout_decode`. Command storage can be replayed with patched addresses. |
+| GPU PM4 thread traces | GPU profiling extension version 2 `device_query_trace_layout` plans the traced shader engines. The caller supplies one storage range and places the encoded START and STOP sequences. | STOP retires and the storage becomes host visible before `trace_layout_decode`. The trace bytes stay in caller storage. |
 | AQL dispatch interval | An AQL family advertises `DISPATCH_TIMESTAMPS`; queue creation selects `AMDF_GPU_USER_QUEUE_FLAG_DISPATCH_TIMESTAMPS`. Firmware writes the dispatch's native completion signal. | Each observed dispatch owns an exclusive signal through completion and timestamp consumption. Capture is a queue-lifetime option, while the caller chooses which dispatches receive observation signals. |
 | XDNA transaction marker | `context_query_result_buffer_info` supplies destination geometry. The caller attaches backing and supplies `RECORD_TIMER` instructions and the finite record protocol. | Every result writer retires before native collection and host cache acquire. Valid extent follows the caller's record protocol. |
 | XDNA automatic firmware events | `device_query_firmware_trace_info` reports recorder state, schema, clock, and read-storage requirements. `device_read_firmware_trace` returns device-wide events with native context and opcode fields, without application-submission attribution. | Native transport can lose data. Read flags and native byte positions describe progress; neither an event nor an empty read retires application work. |
@@ -112,6 +113,32 @@ The catalog marks an event `VERIFIED` when its count matched a known workload on
 that exact GFX IP stepping. An event without the flag comes from register
 databases alone. Cycle events are never marked, because no workload predicts
 their value.
+
+## Tracing an interval
+
+Version 2 of the same extension describes thread traces. A trace records the
+waves and instructions of one SIMD of one workgroup processor in each selected
+shader engine. It shows how sampled waves executed and does not count a whole
+dispatch.
+
+`device_query_trace_layout` turns a selection into a storage size and two
+sequences. The caller allocates the storage, places START before the traced
+commands and STOP after them, and reads the outcome with `trace_layout_decode`
+once STOP has retired. The result gives each engine's length, its dropped
+tokens and whether the buffer filled. The bytes themselves use the native
+trace encoding, which a trace decoder reads.
+
+START programs page numbers into trace registers, and some of them share a
+DWORD with other fields. `trace_layout_query_relocations` therefore describes
+single DWORDs with a shift and a base value.
+
+Trace registers have the same device-wide ownership as counter registers, and a
+trace and a counter interval can cover the same commands. STOP waits on the
+queue until the hardware has written every buffer. A layout without the
+`VERIFIED` flag has never run on that GFX IP stepping, and a wrong register
+value can stall the queue there.
+
+## Stable clocks
 
 `clock_lease_create` requests the driver's standard profiling clocks. The
 setting changes the speed of every process on the device and has one holder. A

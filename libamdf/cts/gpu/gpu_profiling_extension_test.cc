@@ -4,6 +4,7 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -49,6 +50,30 @@ TEST(GpuProfilingExtensionTest, PublishesACompleteTableWithoutADevice) {
   EXPECT_NE(api->counter_layout_decode, nullptr);
   EXPECT_NE(api->clock_lease_create, nullptr);
   EXPECT_NE(api->clock_lease_destroy, nullptr);
+  EXPECT_NE(api->device_query_trace_layout, nullptr);
+  EXPECT_NE(api->trace_layout_encode, nullptr);
+  EXPECT_NE(api->trace_layout_query_relocations, nullptr);
+  EXPECT_NE(api->trace_layout_decode, nullptr);
+}
+
+TEST(GpuProfilingExtensionTest, FirstVersionEndsBeforeTraces) {
+  const amdf_api_t* api = nullptr;
+  ASSERT_EQ(amdf_cts_provider_query_api()(AMDF_ABI_VERSION_LATEST,
+                                          AMDF_ABI_VERSION_LATEST, &api),
+            AMDF_STATUS_OK);
+  const void* extension = nullptr;
+  ASSERT_EQ(
+      api->query_extension(AMDF_EXTENSION_GPU_PROFILING,
+                           AMDF_GPU_PROFILING_EXTENSION_VERSION_1,
+                           AMDF_GPU_PROFILING_EXTENSION_VERSION_1, &extension),
+      AMDF_STATUS_OK);
+  const auto* profiling =
+      static_cast<const amdf_gpu_profiling_api_t*>(extension);
+  EXPECT_EQ(profiling->extension_version,
+            AMDF_GPU_PROFILING_EXTENSION_VERSION_1);
+  EXPECT_EQ(profiling->structure_size,
+            offsetof(amdf_gpu_profiling_api_t, device_query_trace_layout));
+  EXPECT_NE(profiling->clock_lease_destroy, nullptr);
 }
 
 TEST(GpuProfilingExtensionTest, RejectsAnUnknownVersion) {
@@ -132,6 +157,42 @@ TEST_F(GpuDeviceFixture, RejectsInvalidCounterSelectionsWithoutOutput) {
             amdf_make_api_status(AMDF_STATUS_CODE_INVALID_ARGUMENT));
   EXPECT_EQ(profiling->clock_lease_destroy(nullptr),
             amdf_make_api_status(AMDF_STATUS_CODE_INVALID_ARGUMENT));
+}
+
+TEST_F(GpuDeviceFixture, TraceLayoutValidatesBeforeOutput) {
+  const amdf_gpu_profiling_api_t* profiling = QueryProfilingApi();
+  ASSERT_NE(profiling, nullptr);
+  amdf_gpu_trace_selection_t selection = {};
+  selection.type = AMDF_STRUCTURE_TYPE_GPU_TRACE_SELECTION;
+  selection.structure_size = sizeof(selection);
+  selection.workgroup_processor = AMDF_GPU_TRACE_PROCESSOR_FIRST_ACTIVE;
+  selection.engine_byte_length = AMDF_GPU_TRACE_MINIMUM_ENGINE_BYTE_LENGTH;
+  amdf_gpu_trace_layout_t untouched = {};
+  untouched.type = AMDF_STRUCTURE_TYPE_GPU_TRACE_LAYOUT;
+  untouched.structure_size = sizeof(untouched);
+  amdf_gpu_trace_layout_t layout = untouched;
+  EXPECT_EQ(profiling->device_query_trace_layout(nullptr, &selection, &layout),
+            amdf_make_api_status(AMDF_STATUS_CODE_INVALID_ARGUMENT));
+  EXPECT_EQ(profiling->device_query_trace_layout(device_, nullptr, &layout),
+            amdf_make_api_status(AMDF_STATUS_CODE_INVALID_ARGUMENT));
+  EXPECT_EQ(std::memcmp(&layout, &untouched, sizeof(layout)), 0);
+
+  const amdf_status_t status =
+      profiling->device_query_trace_layout(device_, &selection, &layout);
+  if (status == amdf_make_api_status(AMDF_STATUS_CODE_UNSUPPORTED)) {
+    EXPECT_EQ(std::memcmp(&layout, &untouched, sizeof(layout)), 0);
+    GTEST_SKIP() << "device has no trace register table";
+  }
+  ASSERT_EQ(status, AMDF_STATUS_OK);
+  ASSERT_GT(layout.engine_count, 0u);
+  EXPECT_GT(layout.storage_byte_length,
+            layout.engine_count * layout.engine_byte_length);
+
+  layout = untouched;
+  selection.shader_engine_mask = UINT32_C(1) << 31;
+  EXPECT_EQ(profiling->device_query_trace_layout(device_, &selection, &layout),
+            amdf_make_api_status(AMDF_STATUS_CODE_NOT_FOUND));
+  EXPECT_EQ(std::memcmp(&layout, &untouched, sizeof(layout)), 0);
 }
 
 }  // namespace

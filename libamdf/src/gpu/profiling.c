@@ -12,6 +12,7 @@
 #include "libamdf/src/gpu/counter_layout.h"
 #include "libamdf/src/gpu/device.h"
 #include "libamdf/src/gpu/endpoint_profile.h"
+#include "libamdf/src/gpu/trace_layout.h"
 #include "libamdf/src/gpu/umd/profiling.h"
 #include "libamdf/src/structure.h"
 
@@ -88,6 +89,31 @@ static amdf_status_t AMDF_CALL amdf_gpu_device_query_counter_layout(
                                             counter_ids, out_layout);
 }
 
+static amdf_status_t AMDF_CALL amdf_gpu_device_query_trace_layout(
+    amdf_device_t* device, const amdf_gpu_trace_selection_t* selection,
+    amdf_gpu_trace_layout_t* out_layout) {
+  amdf_status_t status = amdf_structure_validate_input(
+      selection, AMDF_STRUCTURE_TYPE_GPU_TRACE_SELECTION,
+      (uint32_t)sizeof(amdf_gpu_trace_selection_t));
+  if (!amdf_status_is_ok(status)) {
+    return status;
+  }
+  status = amdf_structure_validate_output(
+      out_layout, AMDF_STRUCTURE_TYPE_GPU_TRACE_LAYOUT,
+      (uint32_t)sizeof(amdf_gpu_trace_layout_t));
+  if (!amdf_status_is_ok(status)) {
+    return status;
+  }
+  amdf_gpu_counter_target_t target;
+  amdf_gpu_umd_shader_topology_t topology;
+  status = amdf_gpu_profiling_query_target(device, &target, &topology);
+  if (!amdf_status_is_ok(status)) {
+    return status;
+  }
+  return amdf_gpu_trace_layout_initialize(target, &topology, selection,
+                                          out_layout);
+}
+
 static amdf_status_t AMDF_CALL amdf_gpu_clock_lease_create(
     amdf_device_t* device, amdf_gpu_clock_lease_t** out_lease) {
   if (device == NULL || out_lease == NULL) {
@@ -139,7 +165,8 @@ amdf_gpu_clock_lease_destroy(amdf_gpu_clock_lease_t* lease) {
 }
 
 static const amdf_gpu_profiling_api_t amdf_gpu_profiling_api_v1 = {
-    .structure_size = sizeof(amdf_gpu_profiling_api_t),
+    .structure_size =
+        offsetof(amdf_gpu_profiling_api_t, device_query_trace_layout),
     .extension_version = AMDF_GPU_PROFILING_EXTENSION_VERSION_1,
     .device_enumerate_counters = amdf_gpu_device_enumerate_counters,
     .device_query_counter_layout = amdf_gpu_device_query_counter_layout,
@@ -151,13 +178,35 @@ static const amdf_gpu_profiling_api_t amdf_gpu_profiling_api_v1 = {
     .clock_lease_destroy = amdf_gpu_clock_lease_destroy,
 };
 
+static const amdf_gpu_profiling_api_t amdf_gpu_profiling_api_v2 = {
+    .structure_size = sizeof(amdf_gpu_profiling_api_t),
+    .extension_version = AMDF_GPU_PROFILING_EXTENSION_VERSION_2,
+    .device_enumerate_counters = amdf_gpu_device_enumerate_counters,
+    .device_query_counter_layout = amdf_gpu_device_query_counter_layout,
+    .counter_layout_encode = amdf_gpu_counter_layout_encode,
+    .counter_layout_query_relocations =
+        amdf_gpu_counter_layout_query_relocations,
+    .counter_layout_decode = amdf_gpu_counter_layout_decode,
+    .clock_lease_create = amdf_gpu_clock_lease_create,
+    .clock_lease_destroy = amdf_gpu_clock_lease_destroy,
+    .device_query_trace_layout = amdf_gpu_device_query_trace_layout,
+    .trace_layout_encode = amdf_gpu_trace_layout_encode,
+    .trace_layout_query_relocations = amdf_gpu_trace_layout_query_relocations,
+    .trace_layout_decode = amdf_gpu_trace_layout_decode,
+};
+
 amdf_status_t amdf_gpu_profiling_extension_query(
     uint32_t minimum_version, uint32_t maximum_version,
     const void** out_extension_api) {
-  if (minimum_version > AMDF_GPU_PROFILING_EXTENSION_VERSION_1 ||
-      maximum_version < AMDF_GPU_PROFILING_EXTENSION_VERSION_1) {
-    return amdf_make_api_status(AMDF_STATUS_CODE_VERSION_MISMATCH);
+  if (minimum_version <= AMDF_GPU_PROFILING_EXTENSION_VERSION_2 &&
+      maximum_version >= AMDF_GPU_PROFILING_EXTENSION_VERSION_2) {
+    *out_extension_api = &amdf_gpu_profiling_api_v2;
+    return AMDF_STATUS_OK;
   }
-  *out_extension_api = &amdf_gpu_profiling_api_v1;
-  return AMDF_STATUS_OK;
+  if (minimum_version <= AMDF_GPU_PROFILING_EXTENSION_VERSION_1 &&
+      maximum_version >= AMDF_GPU_PROFILING_EXTENSION_VERSION_1) {
+    *out_extension_api = &amdf_gpu_profiling_api_v1;
+    return AMDF_STATUS_OK;
+  }
+  return amdf_make_api_status(AMDF_STATUS_CODE_VERSION_MISMATCH);
 }

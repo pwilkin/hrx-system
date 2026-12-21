@@ -12,13 +12,24 @@
 /// First version exposing PM4 hardware counters and the stable-clock lease.
 #define AMDF_GPU_PROFILING_EXTENSION_VERSION_1 1u
 
+/// Adds PM4 thread traces.
+#define AMDF_GPU_PROFILING_EXTENSION_VERSION_2 2u
+
 /// Most recent GPU profiling extension described by this header.
 #define AMDF_GPU_PROFILING_EXTENSION_VERSION_LATEST \
-  AMDF_GPU_PROFILING_EXTENSION_VERSION_1
+  AMDF_GPU_PROFILING_EXTENSION_VERSION_2
 
 /// An `amdf_gpu_counter_layout_t` output structure.
 #define AMDF_STRUCTURE_TYPE_GPU_COUNTER_LAYOUT \
   ((amdf_structure_type_t)0x00050001u)
+
+/// An `amdf_gpu_trace_selection_t` input structure.
+#define AMDF_STRUCTURE_TYPE_GPU_TRACE_SELECTION \
+  ((amdf_structure_type_t)0x00050002u)
+
+/// An `amdf_gpu_trace_layout_t` output structure.
+#define AMDF_STRUCTURE_TYPE_GPU_TRACE_LAYOUT \
+  ((amdf_structure_type_t)0x00050003u)
 
 /// Semantic identity of one hardware counter.
 ///
@@ -247,10 +258,177 @@ enum amdf_gpu_counter_decode_flag_bits_e {
   AMDF_GPU_COUNTER_DECODE_FLAG_UNSYNCHRONIZED = 1u << 1,
 };
 
+/// Shader engines addressable by one trace layout.
+#define AMDF_GPU_TRACE_LAYOUT_ENGINE_CAPACITY 8u
+
+/// Selects the first active workgroup processor of each traced shader engine.
+#define AMDF_GPU_TRACE_PROCESSOR_FIRST_ACTIVE UINT32_MAX
+
+/// Shortest trace buffer of one shader engine in bytes.
+#define AMDF_GPU_TRACE_MINIMUM_ENGINE_BYTE_LENGTH UINT64_C(0x20000)
+/// Longest trace buffer of one shader engine in bytes.
+#define AMDF_GPU_TRACE_MAXIMUM_ENGINE_BYTE_LENGTH UINT64_C(0x1ffff000)
+/// Granularity of a shader engine's trace buffer in bytes.
+#define AMDF_GPU_TRACE_ENGINE_BYTE_LENGTH_GRANULARITY UINT64_C(0x1000)
+
+/// What a thread trace observes.
+///
+/// The hardware traces one SIMD of one workgroup processor of shader array zero
+/// in each selected shader engine. A trace is a sample of the waves that ran
+/// there. It is not a census of a dispatch.
+typedef struct amdf_gpu_trace_selection_t {
+  /// Must be `AMDF_STRUCTURE_TYPE_GPU_TRACE_SELECTION`.
+  amdf_structure_type_t type;
+  /// Caller record size; initialize to `sizeof(amdf_gpu_trace_selection_t)`.
+  uint32_t structure_size;
+  /// Optional input extension chain. No extensions are defined.
+  const void* next;
+  /// Shader engines to trace, one bit per engine index. Zero selects every
+  /// engine in which the requested workgroup processor is active.
+  uint32_t shader_engine_mask;
+  /// Physical workgroup-processor index within shader array zero, or
+  /// `AMDF_GPU_TRACE_PROCESSOR_FIRST_ACTIVE`.
+  uint32_t workgroup_processor;
+  /// SIMD index within the workgroup processor.
+  uint32_t simd;
+  /// Reserved; zero.
+  uint32_t reserved;
+  /// Bytes of trace storage for each selected shader engine.
+  uint64_t engine_byte_length;
+} amdf_gpu_trace_selection_t;
+
+/// Native command sequences of one trace layout.
+///
+/// START, the traced commands and STOP run in that order on one PM4 queue. The
+/// hardware traces only waves of the process that owns the queue.
+typedef uint32_t amdf_gpu_trace_sequence_t;
+enum amdf_gpu_trace_sequence_e {
+  /// Waits for earlier compute work on this queue, records the trace control
+  /// another collector may have left, programs one buffer per selected shader
+  /// engine and enables tracing for this queue.
+  AMDF_GPU_TRACE_SEQUENCE_START = 0,
+  /// Waits for the traced compute work, finishes the trace, waits until the
+  /// hardware has written every buffer, turns tracing off and records each
+  /// engine's outcome.
+  AMDF_GPU_TRACE_SEQUENCE_STOP = 1,
+  /// Number of sequences.
+  AMDF_GPU_TRACE_SEQUENCE_COUNT = 2,
+};
+
+/// Exact storage one trace sequence needs.
+typedef struct amdf_gpu_trace_sequence_info_t {
+  /// DWORDs written by trace_layout_encode.
+  uint32_t word_count;
+  /// DWORDs among them that depend on the storage address.
+  uint32_t relocation_count;
+} amdf_gpu_trace_sequence_info_t;
+
+/// One DWORD of an encoded trace sequence that depends on the storage address.
+///
+/// The DWORD holds `base + (uint32_t)((address + byte_offset) >> shift)`, where
+/// `address` is the one given to trace_layout_encode. Trace registers take page
+/// numbers, and some share a DWORD with other fields, so a relocation covers a
+/// single DWORD and an address in memory takes two of them.
+typedef struct amdf_gpu_trace_relocation_t {
+  /// DWORD to replace.
+  uint32_t word_offset;
+  /// Right shift applied to the 64-bit address.
+  uint32_t shift;
+  /// Value added after the shift.
+  uint32_t base;
+  /// Reserved; zero.
+  uint32_t reserved;
+  /// Byte offset added to the storage address.
+  uint64_t byte_offset;
+} amdf_gpu_trace_relocation_t;
+
+/// Properties of one trace layout.
+typedef uint32_t amdf_gpu_trace_layout_flags_t;
+enum amdf_gpu_trace_layout_flag_bits_e {
+  /// The command sequences ran on this exact GFX IP stepping and a trace
+  /// decoder accepted the result. Without this flag the registers and control
+  /// values are transcribed from register databases and have never been checked
+  /// on this stepping. STOP waits for the hardware on the queue, so a wrong
+  /// value can also stall it.
+  AMDF_GPU_TRACE_LAYOUT_FLAG_VERIFIED = 1u << 0,
+};
+
+/// One traced shader engine.
+typedef struct amdf_gpu_trace_engine_t {
+  /// Shader-engine index.
+  uint32_t shader_engine;
+  /// Physical workgroup-processor index traced in shader array zero.
+  uint32_t workgroup_processor;
+  /// First byte of the engine's trace buffer in the storage.
+  uint64_t byte_offset;
+} amdf_gpu_trace_engine_t;
+
+/// Immutable plan for one thread trace on one device.
+///
+/// The record is a plain value with the lifetime and threading rules of
+/// amdf_gpu_counter_layout_t.
+typedef struct amdf_gpu_trace_layout_t {
+  /// Must be `AMDF_STRUCTURE_TYPE_GPU_TRACE_LAYOUT`.
+  amdf_structure_type_t type;
+  /// Caller record size; initialize to `sizeof(amdf_gpu_trace_layout_t)`.
+  uint32_t structure_size;
+  /// Optional output extension chain. No extensions are defined.
+  void* next;
+  /// Properties established for this device.
+  amdf_gpu_trace_layout_flags_t flags;
+  /// Native register table selected for the device.
+  uint32_t native_target;
+  /// SIMD index traced in each workgroup processor.
+  uint32_t simd;
+  /// Raw token selection programmed into every engine.
+  uint32_t token_mask;
+  /// Bytes of storage one trace needs, over all engines.
+  uint64_t storage_byte_length;
+  /// Bytes of each engine's trace buffer within the storage.
+  uint64_t engine_byte_length;
+  /// Power-of-two alignment of the storage address.
+  uint32_t address_alignment;
+  /// Number of traced shader engines.
+  uint32_t engine_count;
+  /// Storage needed by each sequence, indexed by amdf_gpu_trace_sequence_t.
+  amdf_gpu_trace_sequence_info_t sequences[AMDF_GPU_TRACE_SEQUENCE_COUNT];
+  /// The first `engine_count` entries describe the traced engines in ascending
+  /// order.
+  amdf_gpu_trace_engine_t engines[AMDF_GPU_TRACE_LAYOUT_ENGINE_CAPACITY];
+} amdf_gpu_trace_layout_t;
+
+/// Observations about one engine's trace.
+typedef uint32_t amdf_gpu_trace_result_flags_t;
+enum amdf_gpu_trace_result_flag_bits_e {
+  /// The hardware reported that it finished the trace.
+  AMDF_GPU_TRACE_RESULT_FLAG_FINISHED = 1u << 0,
+  /// The buffer filled. Later execution is not in the trace.
+  AMDF_GPU_TRACE_RESULT_FLAG_BUFFER_FULL = 1u << 1,
+  /// The hardware reported an error while writing the buffer.
+  AMDF_GPU_TRACE_RESULT_FLAG_WRITE_ERROR = 1u << 2,
+  /// Tracing was already on when START ran. Another collector was active, and
+  /// either trace can be damaged.
+  AMDF_GPU_TRACE_RESULT_FLAG_FOREIGN_STATE = 1u << 3,
+};
+
+/// Outcome of one traced shader engine.
+typedef struct amdf_gpu_trace_result_t {
+  /// Bytes the hardware wrote from the start of the engine's buffer.
+  uint64_t byte_length;
+  /// Tokens the hardware dropped because it could not write them in time.
+  uint32_t dropped_count;
+  /// Raw trace status register after the trace stopped.
+  uint32_t native_status;
+  /// Observations about the trace.
+  amdf_gpu_trace_result_flags_t flags;
+  /// Reserved; zero.
+  uint32_t reserved;
+} amdf_gpu_trace_result_t;
+
 /// Host-held request for the device's stable profiling clocks.
 typedef struct amdf_gpu_clock_lease_t amdf_gpu_clock_lease_t;
 
-/// Hardware counters and profiling clock policy of GPU devices.
+/// Hardware counters, thread traces and profiling clock policy of GPU devices.
 ///
 /// The extension describes and encodes; it owns no queue, no result storage
 /// and no session. The caller places the encoded commands in its own PM4
@@ -258,8 +436,8 @@ typedef struct amdf_gpu_clock_lease_t amdf_gpu_clock_lease_t;
 /// decodes after the ending sample has retired. No ordinary submission or
 /// queue path changes because this extension exists.
 ///
-/// Counter registers are shared by the whole device. Nothing here reserves
-/// them: another process, another queue or another API such as Vulkan
+/// Counter and trace registers are shared by the whole device. Nothing here
+/// reserves them: another process, another queue or another API such as Vulkan
 /// performance queries can reprogram them during an interval. The caller
 /// serializes its own intervals over all queues of a device. FOREIGN_STATE
 /// reports what was visible when an interval started. The Linux driver's
@@ -360,6 +538,54 @@ typedef struct amdf_gpu_profiling_api_t {
   /// The caller retires work that depends on the clocks first. Failure keeps
   /// the lease live and may be retried.
   amdf_status_t(AMDF_CALL* clock_lease_destroy)(amdf_gpu_clock_lease_t* lease);
+
+  /// Plans a thread trace of `selection`. Available since version 2.
+  ///
+  /// Returns `UNSUPPORTED` when the device's generation has no register table
+  /// or its provider cannot report shader topology, `NOT_FOUND` when a selected
+  /// shader engine or its workgroup processor does not exist, and
+  /// `INVALID_ARGUMENT` for a SIMD index or buffer length the hardware cannot
+  /// program. The caller initializes both headers; failure leaves `out_layout`
+  /// unchanged. Thread-safe; allocates nothing and may enter the driver.
+  amdf_status_t(AMDF_CALL* device_query_trace_layout)(
+      amdf_device_t* device, const amdf_gpu_trace_selection_t* selection,
+      amdf_gpu_trace_layout_t* out_layout);
+
+  /// Encodes one trace sequence as complete PM4 packets. Available since
+  /// version 2.
+  ///
+  /// `address` is the GPU address of the trace storage, aligned to the layout's
+  /// `address_alignment` and below 2^48. The storage needs device write access
+  /// from the start of START through retirement of STOP. Capacity, single
+  /// writes, threading and disabling a sequence with one NOP header follow
+  /// counter_layout_encode.
+  amdf_status_t(AMDF_CALL* trace_layout_encode)(
+      const amdf_gpu_trace_layout_t* layout, amdf_gpu_trace_sequence_t sequence,
+      uint64_t address, uint32_t word_capacity, uint32_t* out_words);
+
+  /// Lists every address-dependent DWORD of one encoded trace sequence, in
+  /// ascending order. Available since version 2.
+  ///
+  /// `capacity` must cover the sequence's `relocation_count`; otherwise the
+  /// call returns `BUFFER_TOO_SMALL` and writes nothing. Thread-safe; enters no
+  /// driver.
+  amdf_status_t(AMDF_CALL* trace_layout_query_relocations)(
+      const amdf_gpu_trace_layout_t* layout, amdf_gpu_trace_sequence_t sequence,
+      uint32_t capacity, amdf_gpu_trace_relocation_t* out_relocations);
+
+  /// Reads the outcome of each traced engine. Available since version 2.
+  ///
+  /// `address` is the address given to trace_layout_encode, and `storage` the
+  /// host view of the same bytes, made visible by the caller after STOP
+  /// retired. `out_results` receives one entry per traced engine in layout
+  /// order. The trace bytes stay in the engine's buffer in the storage; their
+  /// encoding belongs to a trace decoder. The function cannot tell whether STOP
+  /// ran; the caller tracks completion. `storage` needs DWORD alignment.
+  /// Thread-safe; enters no driver.
+  amdf_status_t(AMDF_CALL* trace_layout_decode)(
+      const amdf_gpu_trace_layout_t* layout, uint64_t address,
+      const void* storage, uint32_t result_capacity,
+      amdf_gpu_trace_result_t* out_results);
 } amdf_gpu_profiling_api_t;
 
 #endif  // AMDF_GPU_PROFILING_H_
