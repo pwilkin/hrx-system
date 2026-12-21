@@ -62,6 +62,9 @@ static iree_status_t iree_hal_command_buffer_validate_binding_requirements(
       requirements.usage == IREE_HAL_BUFFER_USAGE_NONE) {
     // Binding slot is unused and its value in the table is ignored.
     return iree_ok_status();
+  } else if (!binding.buffer && requirements.allows_unbound) {
+    // Commands using the slot are skipped for this execution.
+    return iree_ok_status();
   } else if (!binding.buffer) {
     // Binding is used and required.
     return iree_make_status(
@@ -184,6 +187,12 @@ static iree_status_t iree_hal_command_buffer_validate_buffer_requirements(
   // Merge the binding requirements into the table.
   iree_hal_buffer_binding_requirements_t* table_requirements =
       &validation_state->binding_requirements[buffer_ref.buffer_slot];
+  const bool is_unused = table_requirements->type == 0 &&
+                         table_requirements->usage == 0 &&
+                         !table_requirements->requires_storage;
+  table_requirements->allows_unbound =
+      requirements.allows_unbound &&
+      (is_unused || table_requirements->allows_unbound);
   table_requirements->usage |= requirements.usage;
   table_requirements->requires_storage |= requirements.requires_storage;
   table_requirements->access |= requirements.access;
@@ -308,6 +317,26 @@ iree_status_t iree_hal_command_buffer_timestamp_validation(
       .access = IREE_HAL_MEMORY_ACCESS_WRITE,
       .type = IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE,
       .min_byte_alignment = sizeof(uint64_t),
+  };
+  return iree_hal_command_buffer_validate_buffer_requirements(
+      command_buffer, validation_state, target_ref, requirements);
+}
+
+iree_status_t iree_hal_command_buffer_begin_capture_validation(
+    iree_hal_command_buffer_t* command_buffer,
+    iree_hal_command_buffer_validation_state_t* validation_state,
+    const iree_hal_capture_set_info_t* capture_info,
+    iree_hal_buffer_ref_t target_ref, iree_hal_capture_flags_t flags) {
+  IREE_RETURN_IF_ERROR(iree_hal_command_buffer_validate_categories(
+      command_buffer, validation_state, IREE_HAL_COMMAND_CATEGORY_DISPATCH));
+  const iree_hal_buffer_binding_requirements_t requirements = {
+      .usage = IREE_HAL_BUFFER_USAGE_TRANSFER_TARGET,
+      .access = IREE_HAL_MEMORY_ACCESS_WRITE,
+      .allows_unbound =
+          iree_any_bit_set(flags, IREE_HAL_CAPTURE_FLAG_OPTIONAL_TARGET),
+      .type = IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE |
+              IREE_HAL_MEMORY_TYPE_HOST_VISIBLE,
+      .min_byte_alignment = capture_info->result_alignment,
   };
   return iree_hal_command_buffer_validate_buffer_requirements(
       command_buffer, validation_state, target_ref, requirements);

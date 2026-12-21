@@ -418,6 +418,11 @@ typedef enum iree_hal_queue_family_spec_flag_bits_e {
   // Command timestamps also support submission-relative binding-table targets.
   // Implies COMMAND_TIMESTAMPS.
   IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_INDIRECT_COMMAND_TIMESTAMPS = 1u << 3,
+  // Command buffers can capture performance counters between two points and
+  // write them to direct or binding-table targets. Requires the DISPATCH role.
+  // Counters, permissions and exclusive device state are resolved when a
+  // capture set is created, so creation can still fail.
+  IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_CAPTURES = 1u << 4,
 } iree_hal_queue_family_spec_flag_bits_t;
 
 // Canonical ordinal of one execution-resource constraint group within a queue

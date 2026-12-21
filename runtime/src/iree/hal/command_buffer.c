@@ -120,6 +120,7 @@ IREE_API_EXPORT void iree_hal_command_buffer_initialize(
       &iree_hal_command_buffer_next_profile_id, 1, iree_memory_order_relaxed);
   command_buffer->binding_capacity = binding_capacity;
   command_buffer->binding_count = 0;
+  command_buffer->is_capturing = false;
   command_buffer->validation_state = validation_state;
 
   // Perform initialization validation after we allocate/initialize the concrete
@@ -233,6 +234,10 @@ iree_hal_command_buffer_begin(iree_hal_command_buffer_t* command_buffer) {
 IREE_API_EXPORT iree_status_t
 iree_hal_command_buffer_end(iree_hal_command_buffer_t* command_buffer) {
   IREE_ASSERT_ARGUMENT(command_buffer);
+  if (IREE_UNLIKELY(command_buffer->is_capturing)) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "command buffer ends inside a capture interval");
+  }
   IREE_TRACE_ZONE_BEGIN(z0);
   IF_VALIDATING(command_buffer, {
     IREE_RETURN_AND_END_ZONE_IF_ERROR(
@@ -443,6 +448,79 @@ IREE_API_EXPORT iree_status_t iree_hal_command_buffer_timestamp(
   });
   iree_status_t status = _VTABLE_DISPATCH(command_buffer, timestamp)(
       command_buffer, source_stage_mask, target_stage_mask, target_ref, flags);
+  IREE_TRACE_ZONE_END(z0);
+  return status;
+}
+
+IREE_API_EXPORT iree_status_t iree_hal_command_buffer_begin_capture(
+    iree_hal_command_buffer_t* command_buffer,
+    iree_hal_capture_set_t* capture_set, iree_hal_buffer_ref_t target_ref,
+    iree_hal_capture_flags_t flags) {
+  IREE_ASSERT_ARGUMENT(command_buffer);
+  IREE_ASSERT_ARGUMENT(capture_set);
+  if (IREE_UNLIKELY(flags & ~IREE_HAL_CAPTURE_FLAG_OPTIONAL_TARGET)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "unsupported capture flags: 0x%08" PRIx32, flags);
+  }
+  if (IREE_UNLIKELY(target_ref.buffer &&
+                    (flags & IREE_HAL_CAPTURE_FLAG_OPTIONAL_TARGET))) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "an optional capture target requires a binding-table reference");
+  }
+  if (IREE_UNLIKELY(iree_hal_capture_set_queue_family(capture_set) !=
+                    command_buffer->queue_family)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "capture set belongs to a different queue family");
+  }
+  if (IREE_UNLIKELY(command_buffer->is_capturing)) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "capture intervals do not nest");
+  }
+  const iree_hal_capture_set_info_t* info =
+      iree_hal_capture_set_info(capture_set);
+  if (IREE_UNLIKELY(target_ref.length != info->result_length)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "capture target length is %" PRIdsz
+                            " but the set writes %" PRIdsz " bytes",
+                            target_ref.length, info->result_length);
+  }
+  if (IREE_UNLIKELY(!iree_device_size_has_alignment(target_ref.offset,
+                                                    info->result_alignment))) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "capture target offset %" PRIdsz
+                            " is not aligned to %" PRIdsz " bytes",
+                            target_ref.offset, info->result_alignment);
+  }
+  IREE_TRACE_ZONE_BEGIN(z0);
+  IF_VALIDATING(command_buffer, {
+    IREE_RETURN_AND_END_ZONE_IF_ERROR(
+        z0, iree_hal_command_buffer_begin_capture_validation(
+                command_buffer, VALIDATION_STATE(command_buffer), info,
+                target_ref, flags));
+  });
+  iree_status_t status = _VTABLE_DISPATCH(command_buffer, begin_capture)(
+      command_buffer, capture_set, target_ref, flags);
+  if (iree_status_is_ok(status)) {
+    command_buffer->is_capturing = true;
+  }
+  IREE_TRACE_ZONE_END(z0);
+  return status;
+}
+
+IREE_API_EXPORT iree_status_t
+iree_hal_command_buffer_end_capture(iree_hal_command_buffer_t* command_buffer) {
+  IREE_ASSERT_ARGUMENT(command_buffer);
+  if (IREE_UNLIKELY(!command_buffer->is_capturing)) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "no capture interval is open");
+  }
+  IREE_TRACE_ZONE_BEGIN(z0);
+  iree_status_t status =
+      _VTABLE_DISPATCH(command_buffer, end_capture)(command_buffer);
+  if (iree_status_is_ok(status)) {
+    command_buffer->is_capturing = false;
+  }
   IREE_TRACE_ZONE_END(z0);
   return status;
 }

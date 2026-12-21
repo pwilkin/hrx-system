@@ -23,6 +23,9 @@ typedef struct iree_hal_buffer_binding_requirements_t {
   // separate from exact uses so combining a dispatch with an atomic or transfer
   // command cannot weaken that command's requirements.
   bool requires_storage;
+  // Every recorded use tolerates a NULL buffer in the binding table. A single
+  // use that does not makes the binding required.
+  bool allows_unbound;
   // Required memory properties for the recorded operations.
   iree_hal_memory_type_t type;
   // Minimum binding length containing every recorded reference. A fixed range
@@ -86,6 +89,12 @@ iree_status_t iree_hal_command_buffer_timestamp_validation(
     iree_hal_command_buffer_t* command_buffer,
     iree_hal_command_buffer_validation_state_t* validation_state,
     iree_hal_buffer_ref_t target_ref);
+
+iree_status_t iree_hal_command_buffer_begin_capture_validation(
+    iree_hal_command_buffer_t* command_buffer,
+    iree_hal_command_buffer_validation_state_t* validation_state,
+    const iree_hal_capture_set_info_t* capture_info,
+    iree_hal_buffer_ref_t target_ref, iree_hal_capture_flags_t flags);
 
 iree_status_t iree_hal_command_buffer_atomic_wait_validation(
     iree_hal_command_buffer_t* command_buffer,

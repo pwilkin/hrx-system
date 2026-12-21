@@ -356,7 +356,8 @@ static iree_status_t iree_hal_device_spec_validate_queue_family(
       IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_DYNAMIC_ACQUISITION |
       IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_HOST_MEMORY_BARRIERS |
       IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_TIMESTAMPS |
-      IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_INDIRECT_COMMAND_TIMESTAMPS;
+      IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_INDIRECT_COMMAND_TIMESTAMPS |
+      IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_CAPTURES;
   if (IREE_UNLIKELY(family->flags & ~known_family_flags)) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "device spec queue family %" PRIhsz
@@ -384,6 +385,15 @@ static iree_status_t iree_hal_device_spec_validate_queue_family(
         "device spec queue family %" PRIhsz
         " command timestamps require a frequency and 1..64 valid bits",
         family_ordinal);
+  }
+  if (iree_any_bit_set(family->flags,
+                       IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_CAPTURES) &&
+      !iree_any_bit_set(family->role_flags,
+                        IREE_HAL_QUEUE_FAMILY_ROLE_FLAG_DISPATCH)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "device spec queue family %" PRIhsz
+                            " command captures require the DISPATCH role",
+                            family_ordinal);
   }
   return iree_ok_status();
 }

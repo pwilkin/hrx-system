@@ -13,6 +13,7 @@
 #include "iree/base/api.h"
 #include "iree/hal/atomic.h"
 #include "iree/hal/buffer.h"
+#include "iree/hal/capture.h"
 #include "iree/hal/executable.h"
 #include "iree/hal/memory_scope.h"
 #include "iree/hal/queue.h"
@@ -662,6 +663,43 @@ IREE_API_EXPORT iree_status_t iree_hal_command_buffer_timestamp(
     iree_hal_execution_stage_t target_stage_mask,
     iree_hal_buffer_ref_t target_ref, iree_hal_timestamp_flags_t flags);
 
+// Begins capturing the counters of |capture_set| into |target_ref|.
+//
+// The interval contains the commands recorded until the matching
+// iree_hal_command_buffer_end_capture. All work recorded earlier in the command
+// buffer or submitted earlier to the queue finishes executing before counting
+// starts, the enclosed work finishes before counting stops, and later work
+// starts afterwards. This removes overlap that the commands would otherwise
+// have. It orders execution only: the caller still records the barriers its own
+// memory accesses need. Commands an implementation generates to carry out the
+// enclosed transfers count as part of the interval.
+//
+// Intervals do not nest, and each begins and ends in the same command buffer.
+// One command buffer may contain several intervals of the same or different
+// sets.
+//
+// The target is written for the host. Its contents are defined once the
+// execution completes successfully, after which the caller maps the range and
+// passes it to iree_hal_capture_set_decode. Commands must not read it, because
+// an implementation may deliver the result from the host after the commands
+// finish. The reference length must equal the set's result_length. Its offset
+// and the resolved binding base must satisfy result_alignment. The buffer
+// requires HOST_VISIBLE memory, WRITE access and TRANSFER_TARGET usage, and
+// must support scoped mapping. Binding-table targets resolve independently for
+// each execution. The caller owns the range through execution and decoding, and
+// gives executions that can overlap different ranges.
+//
+// The command buffer retains |capture_set| in every mode. Requires the DISPATCH
+// category and COMMAND_CAPTURES in the queue family specification.
+IREE_API_EXPORT iree_status_t iree_hal_command_buffer_begin_capture(
+    iree_hal_command_buffer_t* command_buffer,
+    iree_hal_capture_set_t* capture_set, iree_hal_buffer_ref_t target_ref,
+    iree_hal_capture_flags_t flags);
+
+// Ends the interval begun by iree_hal_command_buffer_begin_capture.
+IREE_API_EXPORT iree_status_t
+iree_hal_command_buffer_end_capture(iree_hal_command_buffer_t* command_buffer);
+
 // Waits until the atomic value at |target_ref| satisfies |params.condition|.
 //
 // |source_stage_mask| names earlier stages that must complete before the wait
@@ -870,6 +908,16 @@ typedef struct iree_hal_command_buffer_vtable_t {
       iree_hal_execution_stage_t target_stage_mask,
       iree_hal_buffer_ref_t target_ref, iree_hal_timestamp_flags_t flags);
 
+  // Required when the family advertises COMMAND_CAPTURES; otherwise NULL.
+  // Begin and end calls arrive correctly paired. The implementation retains
+  // |capture_set|, which belongs to the command buffer's queue family.
+  iree_status_t(IREE_API_PTR* begin_capture)(
+      iree_hal_command_buffer_t* command_buffer,
+      iree_hal_capture_set_t* capture_set, iree_hal_buffer_ref_t target_ref,
+      iree_hal_capture_flags_t flags);
+  iree_status_t(IREE_API_PTR* end_capture)(
+      iree_hal_command_buffer_t* command_buffer);
+
   iree_status_t(IREE_API_PTR* atomic_wait)(
       iree_hal_command_buffer_t* command_buffer,
       iree_hal_execution_stage_t source_stage_mask,
@@ -941,6 +989,9 @@ struct iree_hal_command_buffer_t {
 
   // Number of indirect binding slots referenced by recorded commands.
   uint32_t binding_count;
+
+  // True between begin_capture and end_capture while recording.
+  bool is_capturing;
 
   // Optional implementation-independent validation state.
   void* validation_state;

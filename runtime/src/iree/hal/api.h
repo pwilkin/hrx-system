@@ -15,6 +15,7 @@
 #include "iree/hal/buffer_allocation.h"  // IWYU pragma: export
 #include "iree/hal/buffer_view.h"        // IWYU pragma: export
 #include "iree/hal/buffer_view_util.h"   // IWYU pragma: export
+#include "iree/hal/capture.h"            // IWYU pragma: export
 #include "iree/hal/channel.h"            // IWYU pragma: export
 #include "iree/hal/channel_provider.h"   // IWYU pragma: export
 #include "iree/hal/command_buffer.h"     // IWYU pragma: export

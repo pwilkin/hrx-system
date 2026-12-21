@@ -15,6 +15,7 @@
 #include "iree/base/time.h"
 #include "iree/hal/allocator.h"
 #include "iree/hal/buffer.h"
+#include "iree/hal/capture.h"
 #include "iree/hal/channel.h"
 #include "iree/hal/channel_provider.h"
 #include "iree/hal/command_buffer.h"
@@ -817,6 +818,21 @@ typedef struct iree_hal_device_vtable_t {
       iree_hal_queue_family_affinity_t queue_family_affinity,
       iree_hal_memory_access_t access, iree_io_file_handle_t* handle,
       iree_hal_external_file_flags_t flags, iree_hal_file_t** out_file);
+
+  // Enumerates the counters |queue_family| can capture. Required when a family
+  // advertises COMMAND_CAPTURES; otherwise NULL.
+  iree_status_t(IREE_API_PTR* query_capture_counters)(
+      iree_hal_device_t* device, const iree_hal_queue_family_t* queue_family,
+      iree_host_size_t capacity, iree_hal_capture_counter_info_t* out_counters,
+      iree_host_size_t* out_count);
+
+  // Creates a capture set for a canonical family owned by |device|. The generic
+  // entry point validates the flags and rejects empty or repeated selections.
+  // Required when a family advertises COMMAND_CAPTURES; otherwise NULL.
+  iree_status_t(IREE_API_PTR* create_capture_set)(
+      iree_hal_device_t* device, const iree_hal_queue_family_t* queue_family,
+      const iree_hal_capture_set_params_t* params,
+      iree_hal_capture_set_t** out_capture_set);
 
   iree_status_t(IREE_API_PTR* create_semaphore)(
       iree_hal_device_t* device,
