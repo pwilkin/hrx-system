@@ -653,6 +653,7 @@ TEST(DeviceProfilingOptionsTest, CloneOwnsBorrowedStringsAndArrays) {
                             executable_function_pattern.size());
   source_options.counter_set_count = 1;
   source_options.counter_sets = &counter_set;
+  source_options.counter_samples.max_sample_count = 12;
 
   std::string omission_message = "no traces";
   iree_hal_profile_omission_t omission = {};
@@ -688,6 +689,7 @@ TEST(DeviceProfilingOptionsTest, CloneOwnsBorrowedStringsAndArrays) {
       cloned_options.counter_sets[0].counter_names[0], IREE_SV("counter0")));
   EXPECT_TRUE(iree_string_view_equal(
       cloned_options.counter_sets[0].counter_names[1], IREE_SV("counter1")));
+  EXPECT_EQ(12u, cloned_options.counter_samples.max_sample_count);
   ASSERT_EQ(1u, cloned_options.omission_count);
   ASSERT_NE(source_options.omissions, cloned_options.omissions);
   EXPECT_EQ(IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES,

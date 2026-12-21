@@ -84,6 +84,11 @@ IREE_FLAG(
     "support safe in-flight profiling snapshots for the requested data.\n"
     "Sink failures are reported when profiling ends.");
 IREE_FLAG(
+    int64_t, device_profiling_counter_max_samples, 0,
+    "Most dispatches sampled by --device_profiling_mode=counters, or 0 for\n"
+    "the device's default. Later dispatches run unsampled and the profile\n"
+    "records how many. Use --device_profiling_filter_* to choose dispatches.");
+IREE_FLAG(
     bool, device_profiling_allow_partial, false,
     "Lets each device keep the largest part of --device_profiling_mode it\n"
     "supports instead of failing when it rejects a data family. A device also\n"
@@ -561,6 +566,19 @@ static iree_status_t iree_hal_begin_device_list_profiling_from_flags(
         IREE_STATUS_INVALID_ARGUMENT,
         "--device_profiling_flush_interval_ms must be non-negative");
   }
+  if (FLAG_device_profiling_counter_max_samples < 0) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "--device_profiling_counter_max_samples must be non-negative");
+  }
+  if (FLAG_device_profiling_counter_max_samples != 0 &&
+      !iree_hal_device_profiling_options_requests_counter_samples(&options)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "--device_profiling_counter_max_samples requires "
+                            "--device_profiling_mode=counters");
+  }
+  options.counter_samples.max_sample_count =
+      (uint64_t)FLAG_device_profiling_counter_max_samples;
   if (options.data_families == IREE_HAL_DEVICE_PROFILING_DATA_NONE) {
     if (counter_names.count != 0) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,

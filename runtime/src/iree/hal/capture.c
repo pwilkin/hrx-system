@@ -19,6 +19,24 @@
 // Capture counters
 //===----------------------------------------------------------------------===//
 
+IREE_API_EXPORT iree_string_view_t
+iree_hal_capture_metric_name(iree_hal_capture_metric_t metric) {
+  switch (metric) {
+    case IREE_HAL_CAPTURE_METRIC_WORKITEMS:
+      return IREE_SV("workitems");
+    case IREE_HAL_CAPTURE_METRIC_SUBGROUPS:
+      return IREE_SV("subgroups");
+    case IREE_HAL_CAPTURE_METRIC_INSTRUCTIONS:
+      return IREE_SV("instructions");
+    case IREE_HAL_CAPTURE_METRIC_VECTOR_INSTRUCTIONS:
+      return IREE_SV("vector-instructions");
+    case IREE_HAL_CAPTURE_METRIC_SCALAR_INSTRUCTIONS:
+      return IREE_SV("scalar-instructions");
+    default:
+      return iree_string_view_empty();
+  }
+}
+
 // Verifies that |queue_family| and its device can create captures.
 static iree_status_t iree_hal_capture_check_queue_family(
     const iree_hal_queue_family_t* queue_family) {

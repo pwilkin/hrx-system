@@ -15,6 +15,31 @@ package(
 )
 
 iree_runtime_cc_library(
+    name = "counter_profile",
+    srcs = ["counter_profile.c"],
+    hdrs = ["counter_profile.h"],
+    deps = [
+        ":profile_event_ring",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/internal",
+        "//runtime/src/iree/base/threading",
+        "//runtime/src/iree/hal",
+    ],
+)
+
+iree_runtime_cc_test(
+    name = "counter_profile_test",
+    srcs = ["counter_profile_test.cc"],
+    deps = [
+        ":counter_profile",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+iree_runtime_cc_library(
     name = "device_spec_builder",
     srcs = ["device_spec_builder.c"],
     hdrs = ["device_spec_builder.h"],

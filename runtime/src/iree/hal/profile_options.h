@@ -232,6 +232,17 @@ typedef struct iree_hal_profile_counter_set_selection_t {
   const iree_string_view_t* counter_names;
 } iree_hal_profile_counter_set_selection_t;
 
+// Bounds on operation-attributed counter sampling. A zero-initialized value
+// selects the producer's defaults.
+//
+// Reading counters makes the device wait for the measured operation to finish,
+// so a session samples a limited number of operations.
+typedef struct iree_hal_profile_counter_sample_options_t {
+  // Most operations to sample in the session, or 0 for the producer's default.
+  // Later operations run unsampled and are reported as skipped.
+  uint64_t max_sample_count;
+} iree_hal_profile_counter_sample_options_t;
+
 // A data family the caller wanted and gave up on for one device.
 typedef struct iree_hal_profile_omission_t {
   // One iree_hal_device_profiling_data_family_bits_t bit that is absent from
@@ -277,6 +288,9 @@ typedef struct iree_hal_device_profiling_options_t {
   // are target-default and best-effort; selections with explicit counter names
   // are strict.
   const iree_hal_profile_counter_set_selection_t* counter_sets;
+
+  // Bounds used when requesting counter samples; ignored otherwise.
+  iree_hal_profile_counter_sample_options_t counter_samples;
 
   // Number of entries in |omissions|.
   iree_host_size_t omission_count;

@@ -2120,7 +2120,7 @@ typedef struct iree_hal_profile_collection_record_t {
   uint64_t lost_count;
   // Delivered operations that shared the measuring hardware with another user.
   uint64_t contended_count;
-  // Most operations the session measures, or 0 without a bound.
+  // Most operations whose data the session keeps, or 0 without a bound.
   uint64_t operation_limit;
 } iree_hal_profile_collection_record_t;
 

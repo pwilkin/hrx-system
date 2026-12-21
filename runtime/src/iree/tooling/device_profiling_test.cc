@@ -209,5 +209,24 @@ TEST(DeviceProfilingTest, UnknownFamilyIsRejected) {
   }
 }
 
+TEST(DeviceProfilingTest, SampleLimitRequiresCounterSamples) {
+  testing::TempFilePath path("device_profiling", ".ireeprof");
+  iree_hal_device_group_t* group = CreateDeviceGroup({kQueueEvents});
+  for (const char* limit : {"5", "-1"}) {
+    SCOPED_TRACE(limit);
+    IREE_ASSERT_OK(ParseFlags(
+        {"--device_profiling_mode=queue-events",
+         "--device_profiling_output=" + path.path(),
+         std::string("--device_profiling_counter_max_samples=") + limit}));
+    iree_hal_profiling_from_flags_t* profiling = nullptr;
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                          iree_hal_begin_device_group_profiling_from_flags(
+                              group, iree_allocator_system(), &profiling));
+    EXPECT_EQ(nullptr, profiling);
+  }
+  IREE_ASSERT_OK(ParseFlags({"--device_profiling_counter_max_samples=0"}));
+  iree_hal_device_group_release(group);
+}
+
 }  // namespace
 }  // namespace iree::tooling

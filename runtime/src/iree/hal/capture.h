@@ -51,7 +51,14 @@ enum iree_hal_capture_metric_e {
   IREE_HAL_CAPTURE_METRIC_VECTOR_INSTRUCTIONS = 4u,
   // Scalar arithmetic instructions issued, counted once per subgroup.
   IREE_HAL_CAPTURE_METRIC_SCALAR_INSTRUCTIONS = 5u,
+  // Number of values above. Not a metric.
+  IREE_HAL_CAPTURE_METRIC_COUNT,
 };
+
+// Returns the stable name of |metric|, such as "subgroups". Returns an empty
+// string for NATIVE and unknown values.
+IREE_API_EXPORT iree_string_view_t
+iree_hal_capture_metric_name(iree_hal_capture_metric_t metric);
 
 // Unit of a counter value.
 typedef uint32_t iree_hal_capture_unit_t;
