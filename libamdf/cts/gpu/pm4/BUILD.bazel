@@ -84,6 +84,7 @@ amdf_cts_test_suite(
         "command_buffer_test.cc",
         "conditional_test.cc",
         "copy_test.cc",
+        "counter_test.cc",
         "dispatch_test.cc",
         "dma_test.cc",
         "event_test.cc",

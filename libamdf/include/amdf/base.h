@@ -290,6 +290,8 @@ enum amdf_extension_id_e {
   AMDF_EXTENSION_GPU = 2,
   /// Portable timing and observation services, independent of device families.
   AMDF_EXTENSION_OBSERVATION = 3,
+  /// GPU hardware counters and profiling clock policy.
+  AMDF_EXTENSION_GPU_PROFILING = 5,
 };
 
 /// Common prefix of every extensible input structure.

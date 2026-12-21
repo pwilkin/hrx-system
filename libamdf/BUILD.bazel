@@ -46,6 +46,7 @@ amdf_library(
         "include/amdf/api.h",
         "include/amdf/base.h",
         "include/amdf/gpu.h",
+        "include/amdf/gpu_profiling.h",
         "include/amdf/memory.h",
         "include/amdf/memory_reservation.h",
         "include/amdf/native_event.h",

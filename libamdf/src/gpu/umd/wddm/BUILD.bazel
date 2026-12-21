@@ -156,6 +156,7 @@ amdf_cc_library(
         "//libamdf/src/gpu/umd/dxg:api",
         "//libamdf/src/gpu/umd/dxg:event",
         "//libamdf/src/gpu/umd/dxg:instance",
+        "//libamdf/src/gpu/umd/dxg:profiling",
         "//libamdf/src/gpu/umd/dxg:user_queue",
     ],
 )
@@ -174,6 +175,7 @@ amdf_cc_library(
         ":memory_reservation",
         "//libamdf/src/gpu/umd/dxg:event",
         "//libamdf/src/gpu/umd/dxg:instance",
+        "//libamdf/src/gpu/umd/dxg:profiling",
         "//libamdf/src/gpu/umd/dxg:user_queue",
         "//libamdf/src/gpu/umd/wddm/provider",
     ],

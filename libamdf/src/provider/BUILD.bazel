@@ -55,6 +55,7 @@ amdf_cc_library(
         "//libamdf/config/provider:gpu": [
             "//libamdf/src/gpu",
             "//libamdf/src/gpu:extension",
+            "//libamdf/src/gpu:profiling",
             "//libamdf/src/gpu/umd:api",
         ],
         "//conditions:default": [],

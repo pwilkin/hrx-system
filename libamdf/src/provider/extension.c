@@ -13,6 +13,7 @@
 
 #if defined(AMDF_HAVE_GPU)
 #include "libamdf/src/gpu/extension.h"
+#include "libamdf/src/gpu/profiling.h"
 #endif  // AMDF_HAVE_GPU
 
 #if defined(AMDF_HAVE_XDNA)
@@ -59,6 +60,9 @@ amdf_status_t AMDF_CALL amdf_extension_query(amdf_extension_id_t extension_id,
     case AMDF_EXTENSION_GPU:
       return amdf_gpu_extension_query(minimum_version, maximum_version,
                                       out_extension_api);
+    case AMDF_EXTENSION_GPU_PROFILING:
+      return amdf_gpu_profiling_extension_query(
+          minimum_version, maximum_version, out_extension_api);
 #endif  // AMDF_HAVE_GPU
 #if defined(AMDF_HAVE_XDNA)
     case AMDF_EXTENSION_XDNA:

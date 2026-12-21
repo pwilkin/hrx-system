@@ -106,6 +106,30 @@ amdf_cc_library(
 )
 
 amdf_cc_library(
+    name = "counter_layout",
+    srcs = ["counter_layout.c"],
+    hdrs = ["counter_layout.h"],
+    deps = ["//libamdf/src/gpu/umd:profiling"],
+)
+
+amdf_cc_library(
+    name = "profiling",
+    srcs = ["profiling.c"],
+    hdrs = ["profiling.h"],
+    visibility = ["//libamdf/src/provider:__pkg__"],
+    deps = [
+        ":counter_layout",
+        ":device",
+        ":endpoint_profile",
+        "//libamdf/src:allocator",
+        "//libamdf/src:device",
+        "//libamdf/src:endpoint",
+        "//libamdf/src:structure",
+        "//libamdf/src/gpu/umd:profiling",
+    ],
+)
+
+amdf_cc_library(
     name = "event",
     srcs = ["event.c"],
     hdrs = ["event.h"],
@@ -147,7 +171,19 @@ amdf_cc_library(
     visibility = ["//libamdf/src/provider:__pkg__"],
     deps = [
         ":extension",
+        ":profiling",
         "//libamdf/src/gpu/umd",
+    ],
+)
+
+amdf_cc_test(
+    name = "counter_layout_test",
+    srcs = ["counter_layout_test.cc"],
+    deps = [
+        ":counter_layout",
+        "//libamdf/src/gpu/umd:profiling",
+        "//third_party:google_test",
+        "//third_party:google_test_main",
     ],
 )
 

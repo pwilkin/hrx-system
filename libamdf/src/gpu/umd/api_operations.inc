@@ -59,6 +59,20 @@ AMDF_GPU_UMD_PLATFORM_OPERATION(amdf_status_t, query_clock_sample,
                                  amdf_queue_command_type_t command_type,
                                  amdf_observation_clock_sample_t* out_sample))
 
+// Reads the device's physical shader population.
+AMDF_GPU_UMD_DXG_SHARED_OPERATION(amdf_status_t, device_query_shader_topology,
+                                  (amdf_gpu_umd_device_t * device,
+                                   amdf_gpu_umd_shader_topology_t*
+                                       out_topology))
+// Requests the native stable profiling clocks.
+AMDF_GPU_UMD_DXG_SHARED_OPERATION(amdf_status_t, clock_lease_acquire,
+                                  (amdf_gpu_umd_device_t * device,
+                                   amdf_gpu_umd_clock_lease_t* out_lease))
+// Restores the previous native clock policy.
+AMDF_GPU_UMD_DXG_SHARED_OPERATION(amdf_status_t, clock_lease_release,
+                                  (amdf_gpu_umd_device_t * device,
+                                   amdf_gpu_umd_clock_lease_t* lease))
+
 // Prepares ordinary native memory.
 AMDF_GPU_UMD_PLATFORM_OPERATION(
     amdf_status_t, memory_prepare,

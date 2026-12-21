@@ -56,6 +56,13 @@ amdf_cc_library(
 )
 
 amdf_cc_library(
+    name = "profiling",
+    hdrs = ["profiling.h"],
+    visibility = ["//libamdf/src/gpu:__subpackages__"],
+    deps = [":device"],
+)
+
+amdf_cc_library(
     name = "endpoint_profile",
     hdrs = ["endpoint_profile.h"],
     visibility = ["//libamdf/src/gpu:__subpackages__"],
@@ -142,6 +149,7 @@ amdf_cc_library(
         ":kernel_queue",
         ":memory",
         ":memory_reservation",
+        ":profiling",
         ":user_queue",
     ],
 )

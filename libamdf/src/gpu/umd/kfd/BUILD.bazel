@@ -196,6 +196,35 @@ amdf_cc_test(
 )
 
 amdf_cc_library(
+    name = "profiling",
+    srcs = ["profiling.c"],
+    target_compatible_with = KFD_COMPATIBILITY,
+    deps = [
+        ":device_state",
+        "//libamdf/src/gpu/umd:profiling",
+        "//libamdf/src/platform/linux:file",
+        "//third_party:linux_amdgpu_uapi",
+        "//third_party:linux_drm_uapi",
+    ],
+)
+
+amdf_cc_test(
+    name = "profiling_test",
+    srcs = ["profiling_test.cc"],
+    linkopts = ["-Wl,--wrap=ioctl"],
+    target_compatible_with = KFD_COMPATIBILITY,
+    deps = [
+        ":device_state",
+        ":profiling",
+        "//libamdf/src/gpu/umd:profiling",
+        "//third_party:google_test",
+        "//third_party:google_test_main",
+        "//third_party:linux_amdgpu_uapi",
+        "//third_party:linux_drm_uapi",
+    ],
+)
+
+amdf_cc_library(
     name = "device_state",
     hdrs = ["device.h"],
     target_compatible_with = KFD_COMPATIBILITY,
@@ -645,6 +674,7 @@ amdf_cc_library(
         ":kernel_queue",
         ":memory",
         ":memory_source",
+        ":profiling",
         ":user_queue",
         "//libamdf/src/gpu/umd:api",
     ],
@@ -664,6 +694,7 @@ amdf_cc_library(
         ":instance",
         ":kernel_queue",
         ":memory",
+        ":profiling",
         ":user_queue",
     ],
 )

@@ -91,6 +91,13 @@ amdf_cc_library(
 )
 
 amdf_cc_library(
+    name = "profiling",
+    srcs = ["profiling.c"],
+    visibility = ["//libamdf/src/gpu/umd:__subpackages__"],
+    deps = [":api"],
+)
+
+amdf_cc_library(
     name = "instance",
     srcs = ["instance.c"],
     visibility = ["//libamdf/src/gpu/umd:__subpackages__"],

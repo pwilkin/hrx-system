@@ -45,13 +45,14 @@ identity, independent observation and checked retirement.
 | Finite GPU/NPU execution | [GPU/XDNA recipes](../interop/gpu/xdna/recipes/README.md#finite-recipes) | GPU transfers or shaders produce NPU inputs and consume its output; native phases are joined on the host without intermediate CPU payload access. |
 | Resident GPU/NPU execution | [resident recipes](../interop/gpu/xdna/recipes/README.md#resident-exchange) | Both dataflow initiators, one/two credits, independently progressing workers, complete per-generation transcripts, backing/payload layouts, startup abort and final drain. The host does not relay intermediate work. |
 | Timestamp observations | [PM4 command processor](pm4/timestamp_test.cc), [PM4 shader](pm4/dispatch_test.cc), [AQL](aql/timestamp_test.cc), [SDMA](sdma/timestamp_test.cc) | Sampling order, written result extents, visibility and completed-use reuse. Resident recipes also retain raw GPU clock observations. |
+| PM4 counter intervals | [counter sequences](pm4/counter_test.cc) | Two disjoint intervals under one START/STOP measure dispatches of different size while a third dispatch between them belongs to neither. Wave and workitem totals match the dispatched grid for events marked verified on the device; other events only establish that the sequences retire. |
 | Automatic AQL dispatch timing | [Completion-signal timestamps](aql/dispatch_timing_test.cc) | Default-off and creation-time enabled capture, 16,387 useful dispatches through four reusable signal slots, completion-before-collection, complete numeric payloads and guards, per-slot timestamp order, nominal durations and measured host bounds. |
 | Live SDMA observations | [Credited timestamp stream](sdma/timestamp_stream_test.cc) | 16,387 timestamped copies reuse four slots while the command stream remains live. Separate publication and returned credits protect complete records; sequence, raw timestamp order, copied payloads and backing guards are checked before native retirement. No clock conversion or profiling-overhead claim follows from correctness runs. |
 
 The [wire-format tests](README.md#build-and-execution) check packet encodings
 without activating hardware. They do not replace native field or composition
-cases. Hardware counters and calibrated performance are separate observation
-surfaces; correctness timestamps alone supply neither.
+cases. The counter case checks counts, not performance. Calibrated performance
+is a separate observation surface that correctness timestamps do not supply.
 
 The COPY_DATA width cases check the destination extent and every source word,
 including explicitly owned trailing source backing for the 32-bit form. They

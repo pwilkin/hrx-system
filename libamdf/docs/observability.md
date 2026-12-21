@@ -7,8 +7,8 @@ does not introduce a library-owned collector or change ordinary submission.
 
 The shared [observation types](../include/amdf/observation.h) describe a clock
 and the progress of a native read. Source-specific operations live in the
-[GPU](../include/amdf/gpu.h) and [XDNA](../include/amdf/xdna.h) extensions.
-Extension negotiation establishes that an API table is present. The selected
+[GPU](../include/amdf/gpu.h), [GPU profiling](../include/amdf/gpu_profiling.h)
+and [XDNA](../include/amdf/xdna.h) extensions. Extension negotiation establishes that an API table is present. The selected
 queue family, live device, context, or native service establishes which
 operations are available.
 
@@ -47,6 +47,7 @@ reset, and observation-source loss require refreshing device/host relations.
 | CPU submission and completion observation | Observation extension host-clock reads around the caller's actual publication and completion operations. | Measures host-observed latency, including scheduling and observation delay. It does not supply device execution timestamps. |
 | GPU PM4 or AQL-carried command-processor clock | Caller-written native timestamp commands and destination storage. `device_query_queue_clock_info` supplies nominal units for the selected queue family. | The command's pipeline stage and explicit dependencies determine what it measures. Result-write completion and the memory edge precede collection. |
 | GPU SDMA clock | Caller-written `TIMESTAMP_GET_GLOBAL` commands around the intended transfer work. The same queue-clock query supplies nominal units. | The caller orders payload release and completion after the ending sample, then acquires the result before reuse. |
+| GPU PM4 hardware counters | GPU profiling extension `device_enumerate_counters` lists the device's counters; `device_query_counter_layout` plans one simultaneous selection. The caller places the encoded START, SAMPLE_BEGIN, SAMPLE_END and STOP sequences and supplies the state record and both samples. | The ending sample retires and becomes host visible before `counter_layout_decode`. Command storage can be replayed with patched addresses. |
 | AQL dispatch interval | An AQL family advertises `DISPATCH_TIMESTAMPS`; queue creation selects `AMDF_GPU_USER_QUEUE_FLAG_DISPATCH_TIMESTAMPS`. Firmware writes the dispatch's native completion signal. | Each observed dispatch owns an exclusive signal through completion and timestamp consumption. Capture is a queue-lifetime option, while the caller chooses which dispatches receive observation signals. |
 | XDNA transaction marker | `context_query_result_buffer_info` supplies destination geometry. The caller attaches backing and supplies `RECORD_TIMER` instructions and the finite record protocol. | Every result writer retires before native collection and host cache acquire. Valid extent follows the caller's record protocol. |
 | XDNA automatic firmware events | `device_query_firmware_trace_info` reports recorder state, schema, clock, and read-storage requirements. `device_read_firmware_trace` returns device-wide events with native context and opcode fields, without application-submission attribution. | Native transport can lose data. Read flags and native byte positions describe progress; neither an event nor an empty read retires application work. |
@@ -72,6 +73,50 @@ Enabling the recorder establishes configuration ownership, not exclusive
 workload execution. A device-wide diagnostic trace is therefore available
 independently of an attributed application timeline; an arbitrary concurrent
 dispatch cannot be identified from an opcode or its position in that trace.
+
+## Counting an interval
+
+The [GPU profiling extension](../include/amdf/gpu_profiling.h) supplies native
+knowledge about PM4 performance counters: which events a generation has, which
+registers select and read them, and which commands sample them in order. It
+creates no session and allocates no result storage. The caller selects the
+interval by placing the four sequences around its own commands.
+
+START and STOP are the setup cost. Several disjoint SAMPLE_BEGIN/SAMPLE_END
+pairs can share one START, so consecutive intervals cost one pair each. Each
+sequence waits for earlier compute work on its queue. An interval therefore
+contains the dispatches between its two samples and removes any overlap between
+those dispatches and the work outside.
+
+Command storage can be encoded once with address zero.
+`counter_layout_query_relocations` then lists the address DWORDs to patch for
+each invocation. Overwriting the first DWORD of a sequence with one NOP header
+turns the whole sequence off, which lets a retained command buffer run without
+counting.
+
+A layout holds what the hardware counts at once. When a selection needs more
+slots than a block has, `device_query_counter_layout` returns
+`RESOURCE_EXHAUSTED`; the caller builds several layouts and repeats the measured
+work. The library does not replay work.
+
+Counter registers belong to the device, not to a queue. One queue's enable
+limits which waves are counted, but the event selection is shared. The caller
+serializes intervals over all its queues. Another process can still reprogram
+the registers; `FOREIGN_STATE` reports only what START found. No counter
+sequence waits for a register, so an overlap costs the values and never the
+queue. On GFX12.0 a result read can overtake its sample request. Samples there
+record a register that each shader engine changes with the request, and
+`UNSYNCHRONIZED` marks an interval whose engines had not confirmed it.
+
+The catalog marks an event `VERIFIED` when its count matched a known workload on
+that exact GFX IP stepping. An event without the flag comes from register
+databases alone. Cycle events are never marked, because no workload predicts
+their value.
+
+`clock_lease_create` requests the driver's standard profiling clocks. The
+setting changes the speed of every process on the device and has one holder. A
+refusal leaves the choice to the caller: measure under the current policy or
+stop.
 
 ## Clock units and correlation
 

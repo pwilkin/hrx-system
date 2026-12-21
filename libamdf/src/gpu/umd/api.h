@@ -14,6 +14,7 @@
 #include "libamdf/src/gpu/umd/kernel_queue.h"
 #include "libamdf/src/gpu/umd/memory.h"
 #include "libamdf/src/gpu/umd/memory_reservation.h"
+#include "libamdf/src/gpu/umd/profiling.h"
 #include "libamdf/src/gpu/umd/user_queue.h"
 
 // Complete internal implementation selected for one coherent native GPU
