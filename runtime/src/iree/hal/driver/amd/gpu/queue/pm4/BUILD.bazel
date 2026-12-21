@@ -36,6 +36,32 @@ iree_runtime_cc_library(
 )
 
 iree_runtime_cc_library(
+    name = "capture",
+    srcs = ["capture.c"],
+    hdrs = ["capture.h"],
+    target_compatible_with = _NATIVE_DEVICE_COMPATIBLE_WITH,
+    deps = [
+        ":commands",
+        "//libamdf:headers",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal/driver/amd:status",
+    ],
+)
+
+iree_runtime_cc_test(
+    name = "capture_test",
+    srcs = ["capture_test.cc"],
+    target_compatible_with = _NATIVE_DEVICE_COMPATIBLE_WITH,
+    deps = [
+        ":capture",
+        "//libamdf:headers",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+iree_runtime_cc_library(
     name = "commands",
     srcs = ["commands.c"],
     hdrs = ["commands.h"],
@@ -143,6 +169,7 @@ iree_runtime_cc_library(
     target_compatible_with = _NATIVE_DEVICE_COMPATIBLE_WITH,
     deps = [
         ":barrier",
+        ":capture",
         ":commands",
         ":dispatch",
         ":launch",
@@ -153,6 +180,7 @@ iree_runtime_cc_library(
         "//runtime/src/iree/base/internal:arena",
         "//runtime/src/iree/base/internal:memory_copy",
         "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/driver/amd/gpu:capture",
         "//runtime/src/iree/hal/driver/amd/gpu:executable",
         "//runtime/src/iree/hal/driver/amd/gpu:kernarg",
         "//runtime/src/iree/hal/driver/amd/gpu:profile",

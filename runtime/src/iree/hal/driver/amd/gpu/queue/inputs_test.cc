@@ -363,4 +363,64 @@ TEST_F(InputsTest, DirectAtomicDefersAddressResolutionUntilDependencies) {
   EXPECT_EQ(value, 0x1000u);
 }
 
+TEST_F(InputsTest, OptionalBindingFollowsTheInvocation) {
+  uint32_t address = 0, repeated = 0, begin = 0, end = 0, same = 0;
+  const iree_hal_buffer_ref_t target =
+      iree_hal_make_indirect_buffer_ref(0, 16, 32);
+  IREE_ASSERT_OK(iree_hal_amd_gpu_command_inputs_add_optional_binding(
+      &inputs_, target, 0, 32, 16, &address));
+  IREE_ASSERT_OK(iree_hal_amd_gpu_command_inputs_add_optional_binding(
+      &inputs_, target, 0, 32, 16, &repeated));
+  IREE_ASSERT_OK(iree_hal_amd_gpu_command_inputs_add_binding_switch(
+      &inputs_, 0, 0xc0004600u, 0xc0101000u, &begin));
+  IREE_ASSERT_OK(iree_hal_amd_gpu_command_inputs_add_binding_switch(
+      &inputs_, 0, 0xc0004600u, 0xc0201000u, &end));
+  IREE_ASSERT_OK(iree_hal_amd_gpu_command_inputs_add_binding_switch(
+      &inputs_, 0, 0xc0004600u, 0xc0101000u, &same));
+  EXPECT_EQ(address, repeated);
+  EXPECT_EQ(begin, same);
+  EXPECT_NE(begin, end);
+  ASSERT_EQ(inputs_.count, 3u);
+  iree_hal_amd_gpu_command_inputs_seal(&inputs_);
+  EXPECT_FALSE(iree_hal_amd_gpu_command_inputs_are_fixed_addresses(&inputs_));
+  binding_.device_address = 0x1000;
+  iree_hal_buffer_binding_t binding = {&buffer_, 0, IREE_HAL_WHOLE_BUFFER};
+  iree_hal_amd_gpu_command_binding_t captured = {};
+  uint64_t values[3] = {};
+  IREE_ASSERT_OK(iree_hal_amd_gpu_command_inputs_capture(
+      &inputs_, {1, &binding}, IREE_HAL_QUEUE_EXECUTE_FLAG_NONE, &captured));
+  EXPECT_EQ(captured.buffer, &buffer_);
+  IREE_ASSERT_OK(
+      iree_hal_amd_gpu_command_inputs_write(&inputs_, &captured, 0, 0, values));
+  EXPECT_EQ(values[address - inputs_.value_base], 0x1000u);
+  EXPECT_EQ(values[begin - inputs_.value_base], 0xc0004600u);
+  EXPECT_EQ(values[end - inputs_.value_base], 0xc0004600u);
+  iree_hal_buffer_release(captured.buffer);
+  // An empty slot disables its consumers instead of failing.
+  binding = {};
+  IREE_ASSERT_OK(iree_hal_amd_gpu_command_inputs_capture(
+      &inputs_, {1, &binding}, IREE_HAL_QUEUE_EXECUTE_FLAG_NONE, &captured));
+  EXPECT_EQ(captured.buffer, nullptr);
+  IREE_ASSERT_OK(
+      iree_hal_amd_gpu_command_inputs_write(&inputs_, &captured, 0, 0, values));
+  EXPECT_EQ(values[address - inputs_.value_base], 0u);
+  EXPECT_EQ(values[begin - inputs_.value_base], 0xc0101000u);
+  EXPECT_EQ(values[end - inputs_.value_base], 0xc0201000u);
+}
+
+TEST_F(InputsTest, OptionalBindingStillChecksItsExtent) {
+  uint32_t address = 0;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_command_inputs_add_optional_binding(
+      &inputs_, iree_hal_make_indirect_buffer_ref(0, 48, 32), 0, 32, 16,
+      &address));
+  iree_hal_amd_gpu_command_inputs_seal(&inputs_);
+  const iree_hal_buffer_binding_t binding = {&buffer_, 0,
+                                             IREE_HAL_WHOLE_BUFFER};
+  iree_hal_amd_gpu_command_binding_t captured = {};
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_OUT_OF_RANGE,
+                        iree_hal_amd_gpu_command_inputs_capture(
+                            &inputs_, {1, &binding},
+                            IREE_HAL_QUEUE_EXECUTE_FLAG_NONE, &captured));
+}
+
 }  // namespace

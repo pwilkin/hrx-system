@@ -8,9 +8,11 @@
 
 #include "iree/base/internal/arena.h"
 #include "iree/base/internal/memory_copy.h"
+#include "iree/hal/driver/amd/gpu/capture.h"
 #include "iree/hal/driver/amd/gpu/executable.h"
 #include "iree/hal/driver/amd/gpu/queue/control_program.h"
 #include "iree/hal/driver/amd/gpu/queue/fixup.h"
+#include "iree/hal/driver/amd/gpu/queue/pm4/capture.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/commands.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/dispatch.h"
 #include "iree/hal/driver/amd/gpu/queue/pm4/recording.h"
@@ -84,6 +86,20 @@ typedef struct iree_hal_amd_gpu_pm4_command_buffer_t {
   iree_arena_block_pool_t resource_blocks;
   // Retained buffers/executables, or NULL for explicitly unretained recordings.
   iree_hal_resource_set_t* resources;
+  // Counter capture state, untouched by recordings without an interval.
+  struct {
+    // Retained capture sets in every recording mode, or NULL without any.
+    iree_hal_resource_set_t* sets;
+    // Program of the open interval, dominated by |sets|.
+    const iree_hal_amd_gpu_pm4_capture_program_t* program;
+    // Input holding the open interval's result address.
+    uint32_t address_value;
+    // Byte offset of the open interval's result from that address.
+    uint64_t address_offset;
+    // Binding slot that must have a buffer for the open interval to execute, or
+    // UINT32_MAX if it always executes.
+    uint32_t optional_slot;
+  } capture;
 } iree_hal_amd_gpu_pm4_command_buffer_t;
 
 // Profile-capable recordings reserve a sample base and packet header. Ordinary
@@ -136,6 +152,7 @@ static void iree_hal_amd_gpu_pm4_command_buffer_destroy(
     iree_hal_amd_gpu_recording_deinitialize(&buffer->recording.storage);
   }
   iree_hal_resource_set_free(buffer->resources);
+  iree_hal_resource_set_free(buffer->capture.sets);
   iree_arena_block_pool_deinitialize(&buffer->resource_blocks);
   iree_hal_amd_gpu_command_inputs_deinitialize(&buffer->inputs);
   iree_allocator_free(host_allocator, buffer);
@@ -445,6 +462,10 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_end(
   }
   iree_hal_amd_gpu_pm4_barrier_t barrier =
       iree_hal_amd_gpu_pm4_command_take_barrier(buffer);
+  // Capture results are read by the host without a recorded barrier.
+  if (buffer->capture.sets) {
+    barrier.release_cache_control |= buffer->profile.release;
+  }
   // The primary's confirmed RELEASE_MEM waits for compute and can carry the
   // final writeback. An explicit CS_PARTIAL_FLUSH here can block removal of
   // another queue on the same compute pipe. A trailing acquire still needs
@@ -463,6 +484,9 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_end(
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_seal(buffer));
   if (buffer->resources) {
     iree_hal_resource_set_freeze(buffer->resources);
+  }
+  if (buffer->capture.sets) {
+    iree_hal_resource_set_freeze(buffer->capture.sets);
   }
   if (!buffer->program->fixup_word_count) {
     iree_hal_amd_gpu_recording_deinitialize(&buffer->recording.storage);
@@ -613,6 +637,93 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_buffer_timestamp(
       buffer, iree_hal_amd_gpu_pm4_command_control(
                   buffer, source_stage, target_stage, target,
                   iree_hal_amd_gpu_control_timestamp()));
+}
+
+// Appends one boundary of the open capture interval. Its packets wait for
+// earlier compute work themselves, so only recorded cache actions and copies
+// remain to be ordered before them.
+static iree_status_t iree_hal_amd_gpu_pm4_command_capture_boundary(
+    iree_hal_amd_gpu_pm4_command_buffer_t* buffer,
+    const iree_hal_amd_gpu_pm4_capture_sequence_t* sequence) {
+  iree_hal_amd_gpu_pm4_command_end_grid_batch(buffer);
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_flush_barrier(buffer));
+  if (buffer->pending_dma) {
+    buffer->pending_dma = false;
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_append_barrier(
+        buffer, (iree_hal_amd_gpu_pm4_barrier_t){
+                    .execution = IREE_HAL_AMD_GPU_PM4_BARRIER_EXECUTION_DMA}));
+  }
+  uint32_t offset = 0;
+  uint32_t* words = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_recording_commands(
+      &buffer->recording, sequence->word_count, &offset, &words));
+  memcpy(words, sequence->words, sequence->word_count * sizeof(*words));
+  for (uint32_t i = 0; i < sequence->fixup_count; ++i) {
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_pointer(
+        buffer, false, offset + sequence->fixups[i].word_offset * 4,
+        buffer->capture.address_value,
+        buffer->capture.address_offset + sequence->fixups[i].byte_offset,
+        false));
+  }
+  if (buffer->capture.optional_slot != UINT32_MAX) {
+    uint32_t header_value = 0;
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_command_inputs_add_binding_switch(
+        &buffer->inputs, buffer->capture.optional_slot, sequence->words[0],
+        sequence->skip_header, &header_value));
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_recording_fixup(
+        &buffer->recording.storage, offset, header_value, 0, 0, 0));
+  }
+  ++buffer->program->operation_count;
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_amd_gpu_pm4_command_begin_capture(
+    iree_hal_amd_gpu_pm4_command_buffer_t* buffer,
+    iree_hal_capture_set_t* capture_set, iree_hal_buffer_ref_t target,
+    iree_hal_capture_flags_t flags) {
+  if (!buffer->capture.sets) {
+    IREE_RETURN_IF_ERROR(iree_hal_resource_set_allocate(
+        &buffer->resource_blocks, &buffer->capture.sets));
+  }
+  IREE_RETURN_IF_ERROR(
+      iree_hal_resource_set_insert(buffer->capture.sets, 1, &capture_set));
+  const iree_hal_amd_gpu_pm4_capture_program_t* program =
+      iree_hal_amd_gpu_capture_set_program(capture_set);
+  if (flags & IREE_HAL_CAPTURE_FLAG_OPTIONAL_TARGET) {
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_command_inputs_add_optional_binding(
+        &buffer->inputs, target, IREE_HAL_AMD_GPU_PM4_SITE_QUEUE,
+        program->result_length, IREE_HAL_AMD_GPU_PM4_CAPTURE_RESULT_ALIGNMENT,
+        &buffer->capture.address_value));
+    buffer->capture.optional_slot = target.buffer_slot;
+  } else {
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_command_inputs_add_binding(
+        &buffer->inputs, target, IREE_HAL_AMD_GPU_PM4_SITE_QUEUE,
+        program->result_length, IREE_HAL_AMD_GPU_PM4_CAPTURE_RESULT_ALIGNMENT,
+        false, &buffer->capture.address_value));
+    buffer->capture.optional_slot = UINT32_MAX;
+  }
+  buffer->capture.address_offset = target.offset;
+  buffer->capture.program = program;
+  return iree_hal_amd_gpu_pm4_command_capture_boundary(buffer, &program->begin);
+}
+
+static iree_status_t iree_hal_amd_gpu_pm4_command_buffer_begin_capture(
+    iree_hal_command_buffer_t* base, iree_hal_capture_set_t* capture_set,
+    iree_hal_buffer_ref_t target, iree_hal_capture_flags_t flags) {
+  iree_hal_amd_gpu_pm4_command_buffer_t* buffer = (void*)base;
+  IREE_RETURN_IF_ERROR(iree_status_clone(buffer->recording_status));
+  return iree_hal_amd_gpu_pm4_command_record_status(
+      buffer, iree_hal_amd_gpu_pm4_command_begin_capture(buffer, capture_set,
+                                                         target, flags));
+}
+
+static iree_status_t iree_hal_amd_gpu_pm4_command_buffer_end_capture(
+    iree_hal_command_buffer_t* base) {
+  iree_hal_amd_gpu_pm4_command_buffer_t* buffer = (void*)base;
+  IREE_RETURN_IF_ERROR(iree_status_clone(buffer->recording_status));
+  return iree_hal_amd_gpu_pm4_command_record_status(
+      buffer, iree_hal_amd_gpu_pm4_command_capture_boundary(
+                  buffer, &buffer->capture.program->end));
 }
 
 static iree_status_t iree_hal_amd_gpu_pm4_command_buffer_atomic_wait(
@@ -1475,6 +1586,8 @@ static const iree_hal_command_buffer_vtable_t
         .end_debug_group = iree_hal_amd_gpu_pm4_command_buffer_end_debug_group,
         .barrier = iree_hal_amd_gpu_pm4_command_buffer_barrier,
         .timestamp = iree_hal_amd_gpu_pm4_command_buffer_timestamp,
+        .begin_capture = iree_hal_amd_gpu_pm4_command_buffer_begin_capture,
+        .end_capture = iree_hal_amd_gpu_pm4_command_buffer_end_capture,
         .atomic_wait = iree_hal_amd_gpu_pm4_command_buffer_atomic_wait,
         .atomic_store = iree_hal_amd_gpu_pm4_command_buffer_atomic_store,
         .atomic_rmw = iree_hal_amd_gpu_pm4_command_buffer_atomic_rmw,

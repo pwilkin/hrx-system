@@ -67,12 +67,31 @@ iree_runtime_cc_benchmark(
 )
 
 iree_runtime_cc_library(
+    name = "capture",
+    srcs = ["capture.c"],
+    hdrs = ["capture.h"],
+    target_compatible_with = _NATIVE_DEVICE_COMPATIBLE_WITH,
+    visibility = ["//runtime/src/iree/hal/driver/amd:__subpackages__"],
+    deps = [
+        ":context",
+        "//libamdf:headers",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/threading",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/driver/amd:status",
+        "//runtime/src/iree/hal/driver/amd/fabric:memory",
+        "//runtime/src/iree/hal/driver/amd/gpu/queue/pm4:capture",
+    ],
+)
+
+iree_runtime_cc_library(
     name = "device",
     srcs = ["device.c"],
     hdrs = ["device.h"],
     target_compatible_with = _NATIVE_DEVICE_COMPATIBLE_WITH,
     visibility = ["//runtime/src/iree/hal/driver/amd:__subpackages__"],
     deps = [
+        ":capture",
         ":code",
         ":completion",
         ":context",

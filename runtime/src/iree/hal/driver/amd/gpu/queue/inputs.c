@@ -12,7 +12,13 @@ enum {
   IREE_HAL_AMD_GPU_INPUT_IMAGE = 2,
   IREE_HAL_AMD_GPU_INPUT_LENGTH = 3,
   IREE_HAL_AMD_GPU_INPUT_COOPERATIVE_STATE = 4,
+  IREE_HAL_AMD_GPU_INPUT_SWITCH = 5,
+  // Requirement bits: queue and program sites, then the logical length.
   IREE_HAL_AMD_GPU_BINDING_LENGTH = 1u << 2,
+  // Sites used only while the slot has a buffer, shifted like required sites.
+  IREE_HAL_AMD_GPU_BINDING_OPTIONAL_SHIFT = 3,
+  IREE_HAL_AMD_GPU_BINDING_REQUIRED_MASK =
+      (1u << IREE_HAL_AMD_GPU_BINDING_OPTIONAL_SHIFT) - 1,
 };
 
 // A deduplicated invocation input. Recording aggregates alignment and overflow
@@ -21,17 +27,20 @@ enum {
 typedef struct iree_hal_amd_gpu_command_input_t {
   // Buffer/image pointer or binding ordinal, zero for cooperative state.
   uintptr_t key;
-  // Largest displacement used by any fixup consuming this address.
+  // Largest displacement used by any fixup consuming this address. A switch
+  // stores its bound value in the high half and its unbound value in the low.
   uint64_t maximum_offset;
   // Smallest whole-range displacement, or UINT64_MAX for a required address.
   uint64_t minimum_offset;
-  // Direct, binding, image-base, binding-length, or cooperative-state input.
+  // Direct, binding, image-base, binding-length, cooperative-state, or switch
+  // input.
   uint8_t kind;
   // Scalar control base alignment masks: default mode low nibble, INCOMPATIBLE
   // high. Public control offsets are naturally aligned, so both require residue
   // zero.
   uint8_t control_alignment;
-  // Queue/program native site, ignored for image, length, and state inputs.
+  // Queue/program native site, ignored for image, length, state, and switch
+  // inputs.
   uint16_t site;
   // Prepared direct-buffer native slot, unused for other kinds.
   iree_hal_buffer_native_binding_slot_t slot;
@@ -131,7 +140,9 @@ static iree_status_t iree_hal_amd_gpu_command_input(
     const iree_hal_amd_gpu_command_input_t* previous =
         &buffer->entries[candidate];
     if (previous->key == input.key && previous->kind == input.kind &&
-        previous->site == input.site) {
+        previous->site == input.site &&
+        (input.kind != IREE_HAL_AMD_GPU_INPUT_SWITCH ||
+         previous->maximum_offset == input.maximum_offset)) {
       ordinal = candidate;
       break;
     }
@@ -215,10 +226,11 @@ iree_status_t iree_hal_amd_gpu_command_inputs_add_control(
   return iree_ok_status();
 }
 
-iree_status_t iree_hal_amd_gpu_command_inputs_add_binding(
+// |requirement_shift| selects required or optional site bits for a table slot.
+static iree_status_t iree_hal_amd_gpu_command_input_address(
     iree_hal_amd_gpu_command_inputs_t* buffer, iree_hal_buffer_ref_t reference,
     uint32_t site, uint32_t minimum_length, uint32_t alignment,
-    bool whole_transfer, uint32_t* out_value) {
+    bool whole_transfer, uint32_t requirement_shift, uint32_t* out_value) {
   if (minimum_length && reference.length != IREE_HAL_WHOLE_BUFFER &&
       reference.length < minimum_length) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
@@ -252,7 +264,7 @@ iree_status_t iree_hal_amd_gpu_command_inputs_add_binding(
   } else {
     iree_hal_amd_gpu_binding_requirement_t* requirement =
         &buffer->requirements[reference.buffer_slot + 1];
-    requirement->sites |= 1u << site;
+    requirement->sites |= 1u << (site + requirement_shift);
     uint64_t length = 0;
     if (!iree_checked_add_u64(reference.offset, minimum_length, &length)) {
       return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
@@ -263,6 +275,37 @@ iree_status_t iree_hal_amd_gpu_command_inputs_add_binding(
         buffer->command_buffer->binding_count, reference.buffer_slot + 1);
   }
   return iree_hal_amd_gpu_command_input(buffer, input, out_value);
+}
+
+iree_status_t iree_hal_amd_gpu_command_inputs_add_binding(
+    iree_hal_amd_gpu_command_inputs_t* buffer, iree_hal_buffer_ref_t reference,
+    uint32_t site, uint32_t minimum_length, uint32_t alignment,
+    bool whole_transfer, uint32_t* out_value) {
+  return iree_hal_amd_gpu_command_input_address(buffer, reference, site,
+                                                minimum_length, alignment,
+                                                whole_transfer, 0, out_value);
+}
+
+iree_status_t iree_hal_amd_gpu_command_inputs_add_optional_binding(
+    iree_hal_amd_gpu_command_inputs_t* inputs, iree_hal_buffer_ref_t reference,
+    uint32_t site, uint32_t minimum_length, uint32_t alignment,
+    uint32_t* out_value) {
+  IREE_ASSERT(!reference.buffer);
+  return iree_hal_amd_gpu_command_input_address(
+      inputs, reference, site, minimum_length, alignment, false,
+      IREE_HAL_AMD_GPU_BINDING_OPTIONAL_SHIFT, out_value);
+}
+
+iree_status_t iree_hal_amd_gpu_command_inputs_add_binding_switch(
+    iree_hal_amd_gpu_command_inputs_t* inputs, uint32_t binding_slot,
+    uint32_t bound, uint32_t unbound, uint32_t* out_value) {
+  const iree_hal_amd_gpu_command_input_t input = {
+      .key = binding_slot,
+      .kind = IREE_HAL_AMD_GPU_INPUT_SWITCH,
+      .alignment = 1,
+      .maximum_offset = ((uint64_t)bound << 32) | unbound,
+      .minimum_offset = UINT64_MAX};
+  return iree_hal_amd_gpu_command_input(inputs, input, out_value);
 }
 
 // A weighted union forest collapses arbitrarily many whole-copy constraints to
@@ -395,6 +438,13 @@ iree_status_t iree_hal_amd_gpu_command_inputs_capture(
       continue;
     }
     const iree_hal_buffer_binding_t binding = bindings.bindings[i];
+    if (!binding.buffer &&
+        !(requirement->sites & IREE_HAL_AMD_GPU_BINDING_REQUIRED_MASK)) {
+      continue;
+    }
+    const uint32_t sites =
+        requirement->sites |
+        (requirement->sites >> IREE_HAL_AMD_GPU_BINDING_OPTIONAL_SHIFT);
     const uint64_t length =
         binding.length == IREE_HAL_WHOLE_BUFFER
             ? iree_hal_buffer_byte_length(binding.buffer) - binding.offset
@@ -406,7 +456,7 @@ iree_status_t iree_hal_amd_gpu_command_inputs_capture(
     } else {
       iree_hal_amd_gpu_command_binding_t* captured = &captured_bindings[i];
       for (uint32_t site = 0; site < 2 && iree_status_is_ok(status); ++site) {
-        if (requirement->sites & (1u << site)) {
+        if (sites & (1u << site)) {
           status = iree_hal_amd_gpu_command_qualify_binding(
               base->queue_family, binding.buffer, site, &captured->slots[site]);
         }
@@ -443,7 +493,8 @@ iree_status_t iree_hal_amd_gpu_command_inputs_capture(
        ++i) {
     const iree_hal_amd_gpu_binding_requirement_t* requirement =
         &buffer->requirements[i + 1];
-    if (!requirement->sites) {
+    // Copy equalities exist only between required slots.
+    if (!(requirement->sites & IREE_HAL_AMD_GPU_BINDING_REQUIRED_MASK)) {
       continue;
     }
     const uint64_t root_length =
@@ -472,6 +523,13 @@ iree_status_t iree_hal_amd_gpu_command_inputs_write(
       value = bindings[input->key].length;
     } else if (input->kind == IREE_HAL_AMD_GPU_INPUT_COOPERATIVE_STATE) {
       value = cooperative_address;
+    } else if (input->kind == IREE_HAL_AMD_GPU_INPUT_SWITCH) {
+      value = bindings[input->key].buffer ? input->maximum_offset >> 32
+                                          : (uint32_t)input->maximum_offset;
+    } else if (input->kind == IREE_HAL_AMD_GPU_INPUT_BINDING &&
+               !bindings[input->key].buffer) {
+      // Capture admits an empty slot only for optional bindings.
+      value = 0;
     } else {
       iree_hal_buffer_t* source = (void*)input->key;
       iree_hal_buffer_native_binding_slot_t slot = input->slot;

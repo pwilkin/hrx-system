@@ -17,6 +17,7 @@
 #include "iree/hal/driver/amd/fabric/memory_backend.h"
 #include "iree/hal/driver/amd/fabric/memory_spec.h"
 #include "iree/hal/driver/amd/fabric/transient_buffer_pool.h"
+#include "iree/hal/driver/amd/gpu/capture.h"
 #include "iree/hal/driver/amd/gpu/code.h"
 #include "iree/hal/driver/amd/gpu/code_queue.h"
 #include "iree/hal/driver/amd/gpu/device_failure.h"
@@ -195,6 +196,8 @@ typedef struct iree_hal_amd_gpu_device_t {
   iree_hal_amd_gpu_semaphore_wait_context_t semaphore_wait;
   // Optional shared shader reports, consumed within the serialized drain.
   iree_hal_amd_gpu_feedback_t feedback;
+  // State shared by capture sets, idle until the first one is created.
+  iree_hal_amd_gpu_capture_service_t capture;
   // Optional profiling session, owned until externally serialized idle end.
   iree_hal_amd_gpu_profile_t* profile;
   // Retained placement-local process infrastructure, independent of the pool.
@@ -403,6 +406,13 @@ static iree_status_t iree_hal_amd_gpu_device_build_spec(
         i == 0 ? maximum_queue_count
                : IREE_HAL_AMD_GPU_QUEUE_COORDINATE_CAPACITY,
         device->host_allocator, &family_storage[i], &families[i]);
+  }
+  if (iree_status_is_ok(status) &&
+      device->command_type == AMDF_QUEUE_COMMAND_TYPE_GPU_PM4 &&
+      device->queue_options.publication_mode ==
+          AMDF_QUEUE_PUBLICATION_MODE_USER &&
+      iree_hal_amd_gpu_capture_service_is_available(&device->capture)) {
+    families[0].flags |= IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_CAPTURES;
   }
   const iree_hal_device_queue_spec_t queues = {
       .family_count = family_count,
@@ -734,6 +744,11 @@ static bool iree_hal_amd_gpu_device_release_children(
     iree_hal_amd_gpu_context_report_status(
         device->context, (iree_hal_device_t*)device, profile_status);
     iree_status_free(profile_status);
+  }
+  if (!iree_hal_amd_gpu_capture_service_deinitialize(&device->capture)) {
+    iree_atomic_store(&device->context->cleanup_blocked, 1,
+                      iree_memory_order_relaxed);
+    return false;
   }
   // All executable payloads and their sanitizer registrations have retired.
   // Native backing release joins before the final address domain is removed.
@@ -1263,6 +1278,8 @@ static iree_status_t iree_hal_amd_gpu_device_create_prepared(
   iree_hal_amd_gpu_memory_mapping_context_initialize(
       (iree_hal_device_t*)device, context, &device->publication,
       provisioned_queue_count + 1, host_allocator, &device->memory.mappings);
+  iree_hal_amd_gpu_capture_service_initialize(context, &device->memory.control,
+                                              &device->capture);
   snprintf(device->processor_name, sizeof(device->processor_name), "gfx%u%u%x",
            context->target_info.gfx_ip.major, context->target_info.gfx_ip.minor,
            context->target_info.gfx_ip.stepping);
@@ -1808,6 +1825,25 @@ static iree_status_t iree_hal_amd_gpu_device_create_command_buffer(
       device->host_allocator, out_command_buffer);
 }
 
+static iree_status_t iree_hal_amd_gpu_device_query_capture_counters(
+    iree_hal_device_t* base, const iree_hal_queue_family_t* family,
+    iree_host_size_t capacity, iree_hal_capture_counter_info_t* out_counters,
+    iree_host_size_t* out_count) {
+  iree_hal_amd_gpu_device_t* device = (void*)base;
+  return iree_hal_amd_gpu_capture_service_query_counters(
+      &device->capture, capacity, out_counters, out_count);
+}
+
+static iree_status_t iree_hal_amd_gpu_device_create_capture_set(
+    iree_hal_device_t* base, const iree_hal_queue_family_t* family,
+    const iree_hal_capture_set_params_t* params,
+    iree_hal_capture_set_t** out_capture_set) {
+  iree_hal_amd_gpu_device_t* device = (void*)base;
+  return iree_hal_amd_gpu_capture_set_create(&device->capture, family, params,
+                                             device->host_allocator,
+                                             out_capture_set);
+}
+
 static iree_status_t iree_hal_amd_gpu_device_import_file(
     iree_hal_device_t* base, iree_hal_pool_t* pool,
     iree_hal_queue_family_affinity_t affinity, iree_hal_memory_access_t access,
@@ -1908,6 +1944,8 @@ static const iree_hal_device_vtable_t iree_hal_amd_gpu_device_vtable = {
     .create_command_buffer = iree_hal_amd_gpu_device_create_command_buffer,
     .load_executable = iree_hal_amd_gpu_device_load_executable,
     .import_file = iree_hal_amd_gpu_device_import_file,
+    .query_capture_counters = iree_hal_amd_gpu_device_query_capture_counters,
+    .create_capture_set = iree_hal_amd_gpu_device_create_capture_set,
     .create_semaphore = iree_hal_amd_gpu_device_create_semaphore,
     .query_semaphore_compatibility =
         iree_hal_amd_gpu_device_query_semaphore_compatibility,

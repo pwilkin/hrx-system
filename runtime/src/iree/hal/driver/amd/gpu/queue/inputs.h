@@ -23,7 +23,8 @@ typedef struct iree_hal_amd_gpu_binding_requirement_t {
   // Union root for whole-range copy equalities. Slot zero is constant zero;
   // public bindings occupy indices one through binding_capacity.
   uint32_t parent;
-  // Required native sites and whether the logical length is consumed.
+  // Required native sites, whether the logical length is consumed, and native
+  // sites that only need a buffer when the invocation supplies one.
   uint32_t sites;
   // Packed program-site atomic requirements with default target-error handling.
   uint32_t atomic_operations;
@@ -113,6 +114,22 @@ iree_status_t iree_hal_amd_gpu_command_inputs_equal_lengths(
 iree_status_t iree_hal_amd_gpu_command_inputs_add_length(
     iree_hal_amd_gpu_command_inputs_t* inputs, uint32_t binding_slot,
     uint32_t* out_value);
+
+// Registers an indirect |reference| whose slot an invocation may leave without
+// a buffer. The address then resolves to zero, and the caller must keep every
+// command that uses it from executing; see add_binding_switch. A slot also used
+// through any other function stays required.
+iree_status_t iree_hal_amd_gpu_command_inputs_add_optional_binding(
+    iree_hal_amd_gpu_command_inputs_t* inputs, iree_hal_buffer_ref_t reference,
+    uint32_t site, uint32_t minimum_length, uint32_t alignment,
+    uint32_t* out_value);
+
+// Registers a value that is |bound| for an invocation with a buffer in
+// |binding_slot| and |unbound| for one without. Selects between a packet header
+// and a NOP header covering the same words.
+iree_status_t iree_hal_amd_gpu_command_inputs_add_binding_switch(
+    iree_hal_amd_gpu_command_inputs_t* inputs, uint32_t binding_slot,
+    uint32_t bound, uint32_t unbound, uint32_t* out_value);
 iree_status_t iree_hal_amd_gpu_command_inputs_add_image(
     iree_hal_amd_gpu_command_inputs_t* inputs, const uint64_t* addresses,
     uint32_t* out_value);
@@ -129,7 +146,8 @@ void iree_hal_amd_gpu_command_inputs_seal(
 
 // Returns whether every input is a captured address with an immutable prepared
 // memory view. Called during sealing, never during submission. Table bindings,
-// queue-specific images, lengths, and cooperative state do not qualify.
+// queue-specific images, lengths, switches, and cooperative state do not
+// qualify.
 bool iree_hal_amd_gpu_command_inputs_are_fixed_addresses(
     const iree_hal_amd_gpu_command_inputs_t* inputs);
 
