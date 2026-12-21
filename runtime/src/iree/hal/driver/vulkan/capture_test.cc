@@ -296,6 +296,17 @@ class VulkanCaptureTest : public ::testing::Test {
       std::vector<iree_hal_capture_counter_id_t> ids,
       iree_hal_capture_set_t** out_set,
       iree_hal_capture_set_flags_t flags = IREE_HAL_CAPTURE_SET_FLAG_NONE) {
+    return CreateSetFrom(
+        {
+            .flags = flags,
+            .counter_count = ids.size(),
+            .counter_ids = ids.data(),
+        },
+        out_set);
+  }
+
+  iree_status_t CreateSetFrom(const iree_hal_capture_set_params_t& params,
+                              iree_hal_capture_set_t** out_set) {
     const iree_hal_vulkan_capture_device_t device = {
         &instance_syms_,
         &syms_,
@@ -304,8 +315,6 @@ class VulkanCaptureTest : public ::testing::Test {
         &lock_,
         /*allows_multiple_pools=*/true,
     };
-    const iree_hal_capture_set_params_t params = {flags, ids.size(),
-                                                  ids.data()};
     return iree_hal_vulkan_capture_set_create(&device, &queue_family_,
                                               kFamilyIndex, &params,
                                               iree_allocator_system(), out_set);
@@ -458,6 +467,10 @@ TEST_F(VulkanCaptureTest, RejectsSelectionsItCannotCapture) {
   IREE_EXPECT_STATUS_IS(IREE_STATUS_UNIMPLEMENTED,
                         CreateSet({infos[0].id}, &capture_set,
                                   IREE_HAL_CAPTURE_SET_FLAG_STABLE_CLOCKS));
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_UNIMPLEMENTED,
+      CreateSetFrom({.kind = IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE},
+                    &capture_set));
   driver_.pass_count = 2;
   IREE_EXPECT_STATUS_IS(IREE_STATUS_RESOURCE_EXHAUSTED,
                         CreateSet({infos[0].id}, &capture_set));

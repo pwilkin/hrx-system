@@ -391,6 +391,10 @@ iree_status_t iree_hal_vulkan_capture_set_create(
   IREE_ASSERT_ARGUMENT(params);
   IREE_ASSERT_ARGUMENT(out_capture_set);
   *out_capture_set = NULL;
+  if (params->kind != IREE_HAL_CAPTURE_KIND_COUNTERS) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "Vulkan has no interface for execution traces");
+  }
   if (iree_any_bit_set(params->flags,
                        IREE_HAL_CAPTURE_SET_FLAG_STABLE_CLOCKS)) {
     return iree_make_status(IREE_STATUS_UNIMPLEMENTED,

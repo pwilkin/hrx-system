@@ -168,6 +168,17 @@ IREE_API_EXPORT iree_status_t iree_hal_capture_query_counters(
 // iree_hal_capture_set_t
 //===----------------------------------------------------------------------===//
 
+// What a capture set records during an interval.
+typedef uint32_t iree_hal_capture_kind_t;
+enum iree_hal_capture_kind_e {
+  // How far each selected counter advanced.
+  IREE_HAL_CAPTURE_KIND_COUNTERS = 0u,
+  // A native stream of execution events. The hardware can restrict the stream
+  // to a few compute units, so a trace shows how sampled work executed and is
+  // not a census of the interval.
+  IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE = 1u,
+};
+
 // Device state a capture set requires.
 typedef uint32_t iree_hal_capture_set_flags_t;
 enum iree_hal_capture_set_flag_bits_e {
@@ -180,14 +191,30 @@ enum iree_hal_capture_set_flag_bits_e {
   IREE_HAL_CAPTURE_SET_FLAG_STABLE_CLOCKS = 1u << 0,
 };
 
+// Selection of an execution trace. Zero selects the implementation's defaults.
+typedef struct iree_hal_capture_trace_params_t {
+  // Bytes of trace storage for each partition, rounded up to what the hardware
+  // can program. A longer trace stops when its partition is full.
+  iree_device_size_t partition_length;
+  // Implementation-specific choices as names and values, such as the compute
+  // unit to trace. Each implementation documents its names. An unknown name
+  // fails creation, so a choice is never silently ignored.
+  iree_string_pair_list_t selections;
+} iree_hal_capture_trace_params_t;
+
 // Parameters of a capture set. Storage is borrowed for the call.
 typedef struct iree_hal_capture_set_params_t {
+  // What the set records.
+  iree_hal_capture_kind_t kind;
   // Device state required while the set exists.
   iree_hal_capture_set_flags_t flags;
-  // Number of entries in |counter_ids|. At least one.
+  // Number of entries in |counter_ids|. At least one for COUNTERS and zero for
+  // every other kind.
   iree_host_size_t counter_count;
   // Distinct counters to capture together.
   const iree_hal_capture_counter_id_t* counter_ids;
+  // EXECUTION_TRACE only.
+  iree_hal_capture_trace_params_t trace;
 } iree_hal_capture_set_params_t;
 
 // Placement of one counter's values in decoded output.
@@ -200,23 +227,41 @@ typedef struct iree_hal_capture_set_counter_t {
   uint32_t value_count;
 } iree_hal_capture_set_counter_t;
 
+// Properties of an execution-trace set.
+typedef struct iree_hal_capture_trace_info_t {
+  // Name of the encoding a decoder has to understand, such as `amdgpu_att`.
+  // Static storage.
+  iree_string_view_t format;
+  // Number of separate streams one interval produces.
+  uint32_t partition_count;
+  // Whether the implementation checked its trace programming on this exact
+  // hardware. Otherwise the programming comes from documentation alone. The
+  // trace can then be missing or wrong, and the device can fail.
+  bool is_verified;
+} iree_hal_capture_trace_info_t;
+
 // Storage and layout facts fixed when the set is created.
 typedef struct iree_hal_capture_set_info_t {
+  // What the set records.
+  iree_hal_capture_kind_t kind;
   // Flags the set was created with. All of them are in effect.
   iree_hal_capture_set_flags_t flags;
   // Number of entries in |counters|.
   iree_host_size_t counter_count;
   // Counters in requested order. Owned by the set.
   const iree_hal_capture_set_counter_t* counters;
-  // Number of values decoded from one interval.
+  // Number of values decoded from one interval. Zero for a trace.
   iree_host_size_t value_count;
+  // EXECUTION_TRACE only.
+  iree_hal_capture_trace_info_t trace;
   // Exact length in bytes of one interval's result range.
   iree_device_size_t result_length;
   // Power-of-two alignment of the result range's offset and of its binding.
   iree_device_size_t result_alignment;
 } iree_hal_capture_set_info_t;
 
-// An immutable selection of counters that one queue family captures together.
+// An immutable selection of counters that one queue family captures together,
+// or of one execution trace.
 //
 // The set describes a measurement; it does not start one. A caller selects the
 // measured work by recording iree_hal_command_buffer_begin_capture and
@@ -228,8 +273,9 @@ typedef struct iree_hal_capture_set_info_t {
 // buffer retains the sets it records. Release the set and those command buffers
 // to give the device back.
 //
-// Counter hardware belongs to the whole device. The caller orders submissions
-// so that at most one capture interval executes on a device at a time. An
+// Counter and trace hardware belongs to the whole device. The caller orders
+// submissions so that at most one capture interval of each kind executes on a
+// device at a time. An
 // implementation that can detect an overlap, or a foreign collector, reports it
 // as CONTENDED when the result is decoded.
 //
@@ -237,6 +283,10 @@ typedef struct iree_hal_capture_set_info_t {
 typedef struct iree_hal_capture_set_t iree_hal_capture_set_t;
 
 // Creates a set that captures |params| on command buffers of |queue_family|.
+//
+// Returns IREE_STATUS_UNIMPLEMENTED for a kind the family cannot capture and
+// IREE_STATUS_NOT_FOUND for a trace selection the implementation does not know
+// or the device does not have.
 //
 // All counters are captured in one execution of the measured work. Returns
 // IREE_STATUS_RESOURCE_EXHAUSTED when the hardware cannot count the selection
@@ -281,12 +331,12 @@ enum iree_hal_capture_flag_bits_e {
 typedef uint32_t iree_hal_capture_result_flags_t;
 enum iree_hal_capture_result_flag_bits_e {
   IREE_HAL_CAPTURE_RESULT_FLAG_NONE = 0u,
-  // Another capture or collector used the counters around this interval. The
-  // values may include its work or lose events to its programming.
+  // Another capture or collector used the same hardware around this interval.
+  // The result may include its work or lose events to its programming.
   IREE_HAL_CAPTURE_RESULT_FLAG_CONTENDED = 1u << 0,
 };
 
-// Decodes the result one executed interval wrote.
+// Decodes the counters one executed interval wrote.
 //
 // |result| is a host view of exactly |result_length| bytes at eight-byte
 // alignment, read after the execution completed successfully. |out_values|
@@ -301,6 +351,43 @@ IREE_API_EXPORT iree_status_t iree_hal_capture_set_decode(
     iree_host_size_t value_capacity, iree_hal_capture_value_t* out_values,
     iree_hal_capture_result_flags_t* out_flags);
 
+// Observations about one partition of an execution trace.
+typedef uint32_t iree_hal_capture_trace_partition_flags_t;
+enum iree_hal_capture_trace_partition_flag_bits_e {
+  IREE_HAL_CAPTURE_TRACE_PARTITION_FLAG_NONE = 0u,
+  // The storage filled. Later execution is missing.
+  IREE_HAL_CAPTURE_TRACE_PARTITION_FLAG_TRUNCATED = 1u << 0,
+  // The hardware reported an error or did not finish. The bytes can be damaged
+  // or end early.
+  IREE_HAL_CAPTURE_TRACE_PARTITION_FLAG_INCOMPLETE = 1u << 1,
+};
+
+// One stream of a decoded execution trace.
+typedef struct iree_hal_capture_trace_partition_t {
+  // Hardware unit that produced the stream, such as a shader engine index.
+  uint32_t ordinal;
+  // Observations about the stream.
+  iree_hal_capture_trace_partition_flags_t flags;
+  // First byte of the stream in the interval's result.
+  iree_device_size_t offset;
+  // Bytes of the stream. Zero when the hardware wrote nothing.
+  iree_device_size_t length;
+  // Events the hardware dropped because it could not write them in time.
+  uint64_t dropped_count;
+} iree_hal_capture_trace_partition_t;
+
+// Locates the streams of the execution trace one executed interval wrote.
+//
+// Requirements on |result| and the DATA_LOSS rule are those of
+// iree_hal_capture_set_decode. |out_partitions| receives |partition_count|
+// entries by ascending ordinal. The streams stay in |result| in the format the
+// set's info names; the HAL does not interpret them. Thread-safe.
+IREE_API_EXPORT iree_status_t iree_hal_capture_set_decode_trace(
+    const iree_hal_capture_set_t* capture_set, iree_const_byte_span_t result,
+    iree_host_size_t partition_capacity,
+    iree_hal_capture_trace_partition_t* out_partitions,
+    iree_hal_capture_result_flags_t* out_flags);
+
 //===----------------------------------------------------------------------===//
 // iree_hal_capture_set_t implementation details
 //===----------------------------------------------------------------------===//
@@ -311,9 +398,14 @@ typedef struct iree_hal_capture_set_vtable_t {
   void(IREE_API_PTR* destroy)(iree_hal_capture_set_t* capture_set);
 
   // Receives a range and capacity already validated against the set's info.
+  // Each set is decoded by the method of its kind; the other may be NULL.
   iree_status_t(IREE_API_PTR* decode)(
       const iree_hal_capture_set_t* capture_set, iree_const_byte_span_t result,
       iree_hal_capture_value_t* out_values,
+      iree_hal_capture_result_flags_t* out_flags);
+  iree_status_t(IREE_API_PTR* decode_trace)(
+      const iree_hal_capture_set_t* capture_set, iree_const_byte_span_t result,
+      iree_hal_capture_trace_partition_t* out_partitions,
       iree_hal_capture_result_flags_t* out_flags);
 } iree_hal_capture_set_vtable_t;
 IREE_HAL_ASSERT_VTABLE_LAYOUT(iree_hal_capture_set_vtable_t);

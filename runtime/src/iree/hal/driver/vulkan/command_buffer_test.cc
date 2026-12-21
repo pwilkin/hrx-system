@@ -1563,7 +1563,9 @@ class VulkanCommandBufferCaptureTest : public VulkanCommandBufferTest {
     IREE_EXPECT_OK(iree_hal_vulkan_capture_query_counters(&physical_device_, 0,
                                                           1, &info, &count));
     const iree_hal_capture_set_params_t params = {
-        IREE_HAL_CAPTURE_SET_FLAG_NONE, 1, &info.id};
+        .counter_count = 1,
+        .counter_ids = &info.id,
+    };
     iree_hal_capture_set_t* capture_set = nullptr;
     IREE_EXPECT_OK(iree_hal_vulkan_capture_set_create(
         &device, queue_family_, 0, &params, iree_allocator_system(),

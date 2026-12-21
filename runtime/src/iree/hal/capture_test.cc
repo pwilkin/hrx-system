@@ -342,6 +342,53 @@ TEST_F(CaptureTest, DecodeChecksStorageBeforeTheImplementation) {
           1, values, &flags));
 }
 
+TEST_F(CaptureTest, EachKindHasItsOwnDecoder) {
+  alignas(8) uint8_t bytes[kResultLength + 8] = {};
+  const auto result = iree_make_const_byte_span(bytes, kResultLength);
+  iree_hal_capture_trace_partition_t partitions[2] = {};
+  iree_hal_capture_result_flags_t flags = UINT32_MAX;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        iree_hal_capture_set_decode_trace(
+                            &capture_set_.base, result, 2, partitions, &flags));
+
+  iree_hal_capture_set_vtable_t vtable = {};
+  vtable.destroy = capture_set_vtable_.destroy;
+  vtable.decode_trace = [](const iree_hal_capture_set_t*,
+                           iree_const_byte_span_t,
+                           iree_hal_capture_trace_partition_t* out_partitions,
+                           iree_hal_capture_result_flags_t* out_flags) {
+    out_partitions[1].length = 24;
+    *out_flags = IREE_HAL_CAPTURE_RESULT_FLAG_CONTENDED;
+    return iree_ok_status();
+  };
+  const iree_hal_capture_set_info_t info = {
+      .kind = IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE,
+      .trace = {.format = IREE_SV("test"), .partition_count = 2},
+      .result_length = kResultLength,
+      .result_alignment = kResultAlignment,
+  };
+  TestCaptureSet trace = {};
+  iree_hal_capture_set_initialize(family_, &info, &vtable, &trace.base);
+  IREE_ASSERT_OK(iree_hal_capture_set_decode_trace(&trace.base, result, 2,
+                                                   partitions, &flags));
+  EXPECT_EQ(flags, uint32_t{IREE_HAL_CAPTURE_RESULT_FLAG_CONTENDED});
+  EXPECT_EQ(partitions[1].length, 24u);
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_OUT_OF_RANGE,
+                        iree_hal_capture_set_decode_trace(
+                            &trace.base, result, 1, partitions, &flags));
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      iree_hal_capture_set_decode_trace(
+          &trace.base, iree_make_const_byte_span(bytes, kResultLength + 8), 2,
+          partitions, &flags));
+  iree_hal_capture_value_t value = {};
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_INVALID_ARGUMENT,
+      iree_hal_capture_set_decode(&trace.base, result, 1, &value, &flags));
+  iree_hal_capture_set_release(&trace.base);
+  EXPECT_TRUE(trace.destroyed);
+}
+
 TEST_F(CaptureTest, ReferencesKeepTheSetAlive) {
   iree_hal_capture_set_retain(&capture_set_.base);
   iree_hal_capture_set_release(&capture_set_.base);
@@ -382,6 +429,31 @@ TEST_F(CaptureTest, CreationRequiresSupportAndADistinctSelection) {
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_INVALID_ARGUMENT,
       iree_hal_capture_set_create(family_, &params, &capture_set));
+  EXPECT_EQ(capture_set, nullptr);
+}
+
+TEST_F(CaptureTest, CreationKeepsKindsApart) {
+  const iree_hal_capture_counter_id_t id = 1;
+  const iree_string_pair_t selection = iree_make_cstring_pair("unit", "0");
+  iree_hal_capture_set_t* capture_set = nullptr;
+  const auto create = [&](const iree_hal_capture_set_params_t& params) {
+    return iree_hal_capture_set_create(family_, &params, &capture_set);
+  };
+  // Valid parameters reach the mock, which implements no captures.
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_UNIMPLEMENTED,
+      create({.kind = IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE,
+              .trace = {.partition_length = 4096,
+                        .selections = {.count = 1, .pairs = &selection}}}));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        create({.kind = IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE,
+                                .counter_count = 1,
+                                .counter_ids = &id}));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        create({.counter_count = 1,
+                                .counter_ids = &id,
+                                .trace = {.partition_length = 4096}}));
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, create({.kind = 2}));
   EXPECT_EQ(capture_set, nullptr);
 }
 

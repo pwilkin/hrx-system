@@ -94,9 +94,27 @@ static iree_status_t iree_hal_capture_set_params_validate(
                             "unknown capture set flags: 0x%08" PRIx32,
                             params->flags & ~known_flags);
   }
-  if (IREE_UNLIKELY(!params->counter_count || !params->counter_ids)) {
-    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
-                            "a capture set requires at least one counter");
+  switch (params->kind) {
+    case IREE_HAL_CAPTURE_KIND_COUNTERS:
+      if (IREE_UNLIKELY(!params->counter_count || !params->counter_ids)) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "a counter set requires at least one counter");
+      }
+      if (IREE_UNLIKELY(params->trace.partition_length ||
+                        params->trace.selections.count)) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "a counter set has no trace parameters");
+      }
+      break;
+    case IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE:
+      if (IREE_UNLIKELY(params->counter_count)) {
+        return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                                "an execution trace has no counters");
+      }
+      break;
+    default:
+      return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                              "unknown capture kind %" PRIu32, params->kind);
   }
   for (iree_host_size_t i = 1; i < params->counter_count; ++i) {
     for (iree_host_size_t j = 0; j < i; ++j) {
@@ -158,15 +176,17 @@ IREE_API_EXPORT const iree_hal_capture_set_info_t* iree_hal_capture_set_info(
   return &capture_set->info;
 }
 
-IREE_API_EXPORT iree_status_t iree_hal_capture_set_decode(
-    const iree_hal_capture_set_t* capture_set, iree_const_byte_span_t result,
-    iree_host_size_t value_capacity, iree_hal_capture_value_t* out_values,
-    iree_hal_capture_result_flags_t* out_flags) {
-  IREE_ASSERT_ARGUMENT(capture_set);
-  IREE_ASSERT_ARGUMENT(out_values);
-  IREE_ASSERT_ARGUMENT(out_flags);
-  *out_flags = IREE_HAL_CAPTURE_RESULT_FLAG_NONE;
-  const iree_hal_capture_set_info_t* info = &capture_set->info;
+// Verifies that |result| can hold one interval of a set of the given |kind|.
+static iree_status_t iree_hal_capture_set_check_result(
+    const iree_hal_capture_set_info_t* info, iree_hal_capture_kind_t kind,
+    iree_const_byte_span_t result) {
+  if (IREE_UNLIKELY(info->kind != kind)) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        kind == IREE_HAL_CAPTURE_KIND_COUNTERS
+            ? "capture set records an execution trace, not counters"
+            : "capture set records counters, not an execution trace");
+  }
   if (IREE_UNLIKELY(result.data_length != info->result_length)) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "capture result is %" PRIhsz
@@ -177,6 +197,20 @@ IREE_API_EXPORT iree_status_t iree_hal_capture_set_decode(
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "capture result requires eight-byte alignment");
   }
+  return iree_ok_status();
+}
+
+IREE_API_EXPORT iree_status_t iree_hal_capture_set_decode(
+    const iree_hal_capture_set_t* capture_set, iree_const_byte_span_t result,
+    iree_host_size_t value_capacity, iree_hal_capture_value_t* out_values,
+    iree_hal_capture_result_flags_t* out_flags) {
+  IREE_ASSERT_ARGUMENT(capture_set);
+  IREE_ASSERT_ARGUMENT(out_values);
+  IREE_ASSERT_ARGUMENT(out_flags);
+  *out_flags = IREE_HAL_CAPTURE_RESULT_FLAG_NONE;
+  const iree_hal_capture_set_info_t* info = &capture_set->info;
+  IREE_RETURN_IF_ERROR(iree_hal_capture_set_check_result(
+      info, IREE_HAL_CAPTURE_KIND_COUNTERS, result));
   if (IREE_UNLIKELY(value_capacity < info->value_count)) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                             "capture result has %" PRIhsz
@@ -185,4 +219,26 @@ IREE_API_EXPORT iree_status_t iree_hal_capture_set_decode(
   }
   return _VTABLE_DISPATCH(capture_set, decode)(capture_set, result, out_values,
                                                out_flags);
+}
+
+IREE_API_EXPORT iree_status_t iree_hal_capture_set_decode_trace(
+    const iree_hal_capture_set_t* capture_set, iree_const_byte_span_t result,
+    iree_host_size_t partition_capacity,
+    iree_hal_capture_trace_partition_t* out_partitions,
+    iree_hal_capture_result_flags_t* out_flags) {
+  IREE_ASSERT_ARGUMENT(capture_set);
+  IREE_ASSERT_ARGUMENT(out_partitions);
+  IREE_ASSERT_ARGUMENT(out_flags);
+  *out_flags = IREE_HAL_CAPTURE_RESULT_FLAG_NONE;
+  const iree_hal_capture_set_info_t* info = &capture_set->info;
+  IREE_RETURN_IF_ERROR(iree_hal_capture_set_check_result(
+      info, IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE, result));
+  if (IREE_UNLIKELY(partition_capacity < info->trace.partition_count)) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "execution trace has %" PRIu32
+                            " partitions but storage holds %" PRIhsz,
+                            info->trace.partition_count, partition_capacity);
+  }
+  return _VTABLE_DISPATCH(capture_set, decode_trace)(capture_set, result,
+                                                     out_partitions, out_flags);
 }

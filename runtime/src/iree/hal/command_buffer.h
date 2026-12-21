@@ -663,17 +663,18 @@ IREE_API_EXPORT iree_status_t iree_hal_command_buffer_timestamp(
     iree_hal_execution_stage_t target_stage_mask,
     iree_hal_buffer_ref_t target_ref, iree_hal_timestamp_flags_t flags);
 
-// Begins capturing the counters of |capture_set| into |target_ref|.
+// Begins capturing the counters or the trace of |capture_set| into
+// |target_ref|.
 //
 // The interval contains the commands recorded until the matching
 // iree_hal_command_buffer_end_capture. All work recorded earlier in the command
-// buffer or submitted earlier to the queue finishes executing before counting
-// starts, the enclosed work finishes before counting stops, and later work
-// starts afterwards. This removes overlap that the commands would otherwise
-// have. It orders execution only: the caller still records the barriers its own
-// memory accesses need. Commands an implementation generates to carry out the
-// enclosed ones, such as a shader that performs a copy, count as part of the
-// interval.
+// buffer or submitted earlier to the queue finishes executing before the
+// capture starts, the enclosed work finishes before the capture stops, and
+// later work starts afterwards. This removes overlap that the commands would
+// otherwise have. It orders execution only: the caller still records the
+// barriers its own memory accesses need. Commands an implementation generates
+// to carry out the enclosed ones, such as a shader that performs a copy, count
+// as part of the interval.
 //
 // Intervals do not nest, and each begins and ends in the same command buffer.
 // One command buffer may contain several intervals of the same or different
@@ -681,14 +682,16 @@ IREE_API_EXPORT iree_status_t iree_hal_command_buffer_timestamp(
 //
 // The target is written for the host. Its contents are defined once the
 // execution completes successfully, after which the caller maps the range and
-// passes it to iree_hal_capture_set_decode. Commands must not read it, because
-// an implementation may deliver the result from the host after the commands
-// finish. The reference length must equal the set's result_length. Its offset
-// and the resolved binding base must satisfy result_alignment. The buffer
-// requires HOST_VISIBLE memory, WRITE access and TRANSFER_TARGET usage, and
-// must support scoped mapping. Binding-table targets resolve independently for
-// each execution. The caller owns the range through execution and decoding, and
-// gives executions that can overlap different ranges.
+// passes it to iree_hal_capture_set_decode or
+// iree_hal_capture_set_decode_trace, whichever matches the set's kind. Commands
+// must not read it, because an implementation may deliver the result from the
+// host after the commands finish. The reference length must equal the set's
+// result_length. Its offset and the resolved binding base must satisfy
+// result_alignment. The buffer requires HOST_VISIBLE memory, WRITE access and
+// TRANSFER_TARGET usage, and must support scoped mapping. Binding-table targets
+// resolve independently for each execution. The caller owns the range through
+// execution and decoding, and gives executions that can overlap different
+// ranges.
 //
 // The command buffer retains |capture_set| in every mode. Requires the DISPATCH
 // category and COMMAND_CAPTURES in the queue family specification.
