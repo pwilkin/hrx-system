@@ -67,6 +67,25 @@ iree_runtime_cc_library(
     ],
 )
 
+iree_runtime_cc_test(
+    name = "device_profiling_test",
+    srcs = ["device_profiling_test.cc"],
+    tags = ["requires-filesystem"],
+    deps = [
+        ":device_profiling",
+        "//runtime/src/iree/async",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/tooling:flags",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/testing:mock_device",
+        "//runtime/src/iree/hal/utils:profile_file",
+        "//runtime/src/iree/io:file_handle",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+        "//runtime/src/iree/testing:temp_file",
+    ],
+)
+
 iree_runtime_cc_library(
     name = "device_util",
     srcs = ["device_util.c"],

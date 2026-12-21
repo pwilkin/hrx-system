@@ -6,10 +6,12 @@
 
 #include "iree/tooling/device_profiling.h"
 
+#include <inttypes.h>
 #include <stdio.h>
 #include <string.h>
 
 #include "iree/base/internal/atomics.h"
+#include "iree/base/internal/math.h"
 #include "iree/base/threading/mutex.h"
 #include "iree/base/threading/notification.h"
 #include "iree/base/threading/thread.h"
@@ -81,6 +83,13 @@ IREE_FLAG(
     "active. 0 disables periodic flushing. The selected HAL backend must\n"
     "support safe in-flight profiling snapshots for the requested data.\n"
     "Sink failures are reported when profiling ends.");
+IREE_FLAG(
+    bool, device_profiling_allow_partial, false,
+    "Lets each device keep the largest part of --device_profiling_mode it\n"
+    "supports instead of failing when it rejects a data family. A device also\n"
+    "gives up its counter families when it lacks a counter named by\n"
+    "--device_profiling_counter. The profile records every family a device\n"
+    "does without and the device's reason.");
 IREE_FLAG(
     bool, print_device_statistics, false,
     "Enables a lightweight HAL profiling session and prints aggregate device\n"
@@ -214,41 +223,29 @@ static iree_status_t iree_hal_device_profiling_data_families_from_flags(
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "--device_profiling_mode contains an empty data "
                               "family");
-    } else if (iree_string_view_equal(family_part, IREE_SV("queue-events"))) {
-      *out_data_families |= IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
-    } else if (iree_string_view_equal(family_part, IREE_SV("host-execution"))) {
-      *out_data_families |=
-          IREE_HAL_DEVICE_PROFILING_DATA_HOST_EXECUTION_EVENTS;
-    } else if (iree_string_view_equal(family_part,
-                                      IREE_SV("device-queue-events"))) {
-      *out_data_families |= IREE_HAL_DEVICE_PROFILING_DATA_DEVICE_QUEUE_EVENTS;
-    } else if (iree_string_view_equal(family_part,
-                                      IREE_SV("dispatch-events"))) {
-      *out_data_families |= IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS;
-    } else if (iree_string_view_equal(family_part, IREE_SV("memory-events"))) {
-      *out_data_families |= IREE_HAL_DEVICE_PROFILING_DATA_MEMORY_EVENTS;
-    } else if (iree_string_view_equal(family_part, IREE_SV("device-metrics"))) {
-      *out_data_families |= IREE_HAL_DEVICE_PROFILING_DATA_DEVICE_METRICS;
-    } else if (iree_string_view_equal(family_part,
-                                      IREE_SV("command-region-events"))) {
-      *out_data_families |=
-          IREE_HAL_DEVICE_PROFILING_DATA_COMMAND_REGION_EVENTS;
-    } else if (iree_string_view_equal(family_part, IREE_SV("counters"))) {
-      *out_data_families |= IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
-    } else if (iree_string_view_equal(family_part, IREE_SV("counter-ranges")) ||
-               iree_string_view_equal(family_part, IREE_SV("pmc-ranges"))) {
-      *out_data_families |= IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_RANGES;
-    } else if (iree_string_view_equal(family_part,
-                                      IREE_SV("executable-metadata"))) {
-      *out_data_families |= IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA;
-    } else if (iree_string_view_equal(family_part,
-                                      IREE_SV("executable-traces"))) {
-      *out_data_families |= IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES;
-    } else {
+    }
+    // Accept the former name of the counter range family.
+    if (iree_string_view_equal(family_part, IREE_SV("pmc-ranges"))) {
+      family_part = IREE_SV("counter-ranges");
+    }
+    iree_hal_device_profiling_data_families_t family =
+        IREE_HAL_DEVICE_PROFILING_DATA_NONE;
+    for (uint32_t bit = 0; bit < 64 && !family; ++bit) {
+      const iree_hal_device_profiling_data_families_t candidate = UINT64_C(1)
+                                                                  << bit;
+      if (iree_string_view_equal(
+              family_part,
+              iree_make_cstring_view(
+                  iree_hal_device_profiling_data_family_name(candidate)))) {
+        family = candidate;
+      }
+    }
+    if (!family || iree_string_view_equal(family_part, IREE_SV("unknown"))) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                               "unsupported profiling data family '%.*s'",
                               (int)family_part.size, family_part.data);
     }
+    *out_data_families |= family;
     remaining = iree_string_view_trim(remaining);
   }
   return iree_ok_status();
@@ -427,6 +424,117 @@ static void iree_hal_profiling_from_flags_release_devices(
   iree_allocator_free(profiling->host_allocator, profiling->devices);
 }
 
+// Most data families a partial session can search through. Every attempt that
+// is not the last one fails before the device has done any work.
+#define IREE_HAL_PROFILING_FROM_FLAGS_PARTIAL_FAMILY_CAPACITY 12
+
+// Returns whether a device may answer |options| with |status| and still be
+// profiled without some family: it does not implement one, or it has none of
+// the counters the caller named. Counter names belong to one kind of device
+// while the flags apply to every device.
+static bool iree_hal_profiling_from_flags_is_partial_rejection(
+    iree_status_t status, const iree_hal_device_profiling_options_t* options) {
+  return iree_status_is_unimplemented(status) ||
+         (iree_status_is_unavailable(status) && options->counter_set_count &&
+          iree_hal_device_profiling_options_requests_counters(options));
+}
+
+// Begins profiling |device| with the most families of |options| it accepts and
+// records the others as omissions, each with the device's reason. Consumes
+// |rejection|, the device's answer to the full request.
+//
+// Subsets are tried in decreasing size, so the first accepted one is as large
+// as any, and every request with one more family has already been rejected: its
+// status is the reason for that family's omission.
+static iree_status_t iree_hal_profiling_from_flags_begin_partial(
+    iree_hal_device_t* device,
+    const iree_hal_device_profiling_options_t* options, iree_status_t rejection,
+    iree_allocator_t host_allocator, bool* out_active) {
+  *out_active = false;
+  iree_hal_device_profiling_data_families_t
+      families[IREE_HAL_PROFILING_FROM_FLAGS_PARTIAL_FAMILY_CAPACITY];
+  uint32_t family_count = 0;
+  for (uint64_t remaining = options->data_families; remaining;
+       remaining &= remaining - 1) {
+    if (family_count == IREE_ARRAYSIZE(families)) {
+      return iree_status_annotate(
+          rejection, IREE_SV("too many data families for a partial session"));
+    }
+    families[family_count++] = remaining & (~remaining + 1);
+  }
+  if (!family_count) {
+    return rejection;
+  }
+
+  // The device's answer to each tried subset, indexed by subset.
+  const uint32_t subset_count = UINT32_C(1) << family_count;
+  iree_status_t* rejections = NULL;
+  iree_status_t status = iree_allocator_malloc_array(
+      host_allocator, subset_count, sizeof(*rejections), (void**)&rejections);
+  if (!iree_status_is_ok(status)) {
+    return iree_status_join(rejection, status);
+  }
+  rejections[subset_count - 1] = rejection;
+
+  bool accepted = false;
+  for (uint32_t kept_count = family_count;
+       kept_count-- > 0 && !accepted && iree_status_is_ok(status);) {
+    for (uint32_t subset = subset_count - 1;
+         subset-- > 0 && !accepted && iree_status_is_ok(status);) {
+      if (iree_math_count_ones_u32(subset) != kept_count) {
+        continue;
+      }
+      iree_hal_device_profiling_options_t partial_options = *options;
+      partial_options.data_families = IREE_HAL_DEVICE_PROFILING_DATA_NONE;
+      iree_hal_profile_omission_t omissions[IREE_ARRAYSIZE(families)];
+      for (uint32_t i = 0; i < family_count; ++i) {
+        if (subset & (UINT32_C(1) << i)) {
+          partial_options.data_families |= families[i];
+        } else {
+          const iree_status_t reason = rejections[subset | (UINT32_C(1) << i)];
+          omissions[partial_options.omission_count++] =
+              (iree_hal_profile_omission_t){
+                  .data_family = families[i],
+                  .status_code = iree_status_code(reason),
+                  .message = iree_status_message(reason),
+              };
+        }
+      }
+      partial_options.omissions = omissions;
+      if (!iree_hal_device_profiling_options_requests_counters(
+              &partial_options)) {
+        // A selection without its family is an invalid request.
+        partial_options.counter_set_count = 0;
+        partial_options.counter_sets = NULL;
+      }
+      status = iree_hal_device_profiling_begin(device, &partial_options);
+      if (iree_status_is_ok(status)) {
+        accepted = true;
+        *out_active = partial_options.data_families != 0;
+        const iree_string_view_t device_id = iree_hal_device_id(device);
+        for (iree_host_size_t i = 0; i < partial_options.omission_count; ++i) {
+          fprintf(stderr, "device_profiling: %.*s omits %s: %s; %.*s\n",
+                  (int)device_id.size, device_id.data,
+                  iree_hal_device_profiling_data_family_name(
+                      omissions[i].data_family),
+                  iree_status_code_string(omissions[i].status_code),
+                  (int)omissions[i].message.size, omissions[i].message.data);
+        }
+      } else if (iree_hal_profiling_from_flags_is_partial_rejection(
+                     status, &partial_options)) {
+        rejections[subset] = status;
+        status = iree_ok_status();
+      }
+    }
+  }
+
+  for (uint32_t i = 0; i < subset_count; ++i) {
+    iree_status_free(rejections[i]);
+  }
+  iree_allocator_free(host_allocator, rejections);
+  return status;
+}
+
 static iree_status_t iree_hal_begin_device_list_profiling_from_flags(
     iree_host_size_t device_count, iree_hal_device_t* const* devices,
     iree_allocator_t host_allocator,
@@ -580,6 +688,13 @@ static iree_status_t iree_hal_begin_device_list_profiling_from_flags(
           (options.data_families != IREE_HAL_DEVICE_PROFILING_DATA_NONE ||
            iree_hal_device_profiling_options_requests_lightweight_statistics(
                &options));
+      if (FLAG_device_profiling_allow_partial &&
+          iree_hal_profiling_from_flags_is_partial_rejection(status,
+                                                             &options)) {
+        status = iree_hal_profiling_from_flags_begin_partial(
+            profiling->devices[i], &options, status, host_allocator,
+            &profiling->profile_active[i]);
+      }
     }
   }
   if (iree_status_is_ok(status)) {

@@ -6,6 +6,7 @@
 
 #include "iree/hal/testing/mock_device.h"
 
+#include <inttypes.h>
 #include <string.h>
 
 #include "iree/hal/utils/device_spec_builder.h"
@@ -670,7 +671,10 @@ static iree_status_t iree_hal_mock_device_profiling_begin(
   device->profile_session_id = session_id;
   if (!options->data_families ||
       (options->data_families & ~device->profiling_data_families)) {
-    return iree_make_status(IREE_STATUS_UNIMPLEMENTED);
+    return iree_make_status(
+        IREE_STATUS_UNIMPLEMENTED,
+        "mock device records no data families 0x%" PRIx64,
+        options->data_families & ~device->profiling_data_families);
   }
   if (device->profile_sink) {
     return iree_make_status(IREE_STATUS_FAILED_PRECONDITION);
