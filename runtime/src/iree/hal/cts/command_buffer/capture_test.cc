@@ -4,13 +4,16 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
-// Tests for counter capture intervals in command buffers.
+// Tests for counter and trace capture intervals in command buffers.
 //
 // Counters differ between devices. These tests predict workitem and subgroup
 // counts only: exactly for verified counters attributed to the interval, and as
 // a lower bound for counters that include the whole device. All other counters
 // are captured and decoded without a prediction.
+//
+// Traces are checked for their extent and flags. Their bytes are native.
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <numeric>
@@ -136,6 +139,67 @@ class CommandBufferCaptureTest : public CtsTestBase<> {
       }
     }
     ASSERT_NE(set_, nullptr);
+  }
+
+  // Replaces the counter set with a small execution trace.
+  void SelectTrace() {
+    iree_hal_capture_set_release(set_);
+    set_ = nullptr;
+    const iree_hal_capture_set_params_t params = {
+        .kind = IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE,
+        .trace = {.partition_length = 256 * 1024},
+    };
+    iree_status_t status = iree_hal_capture_set_create(family_, &params, &set_);
+    if (iree_status_is_unimplemented(status) ||
+        iree_status_is_permission_denied(status) ||
+        iree_status_is_unavailable(status)) {
+      const std::string message =
+          FormatSkipStatus(iree::Status(std::move(status)));
+      GTEST_SKIP() << "traces are not available: " << message;
+    }
+    IREE_ASSERT_OK(status);
+    if (!Info().trace.is_verified) {
+      GTEST_SKIP() << "trace programming never ran on this device";
+    }
+  }
+
+  // Checks the trace in result |index| and returns its longest stream.
+  uint64_t LongestStream(iree_hal_buffer_t* buffer, iree_host_size_t index) {
+    const std::vector<uint8_t> bytes = ReadResult(buffer, index);
+    for (size_t i = Info().result_length; i < bytes.size(); ++i) {
+      if (bytes[i] != kGuard) {
+        ADD_FAILURE() << "write after the result at byte " << i;
+        return 0;
+      }
+    }
+    std::vector<uint64_t> aligned(iree_host_align(Info().result_length, 8) / 8);
+    memcpy(aligned.data(), bytes.data(), Info().result_length);
+    std::vector<iree_hal_capture_trace_partition_t> partitions(
+        Info().trace.partition_count);
+    iree_hal_capture_result_flags_t flags = 0;
+    IREE_EXPECT_OK(iree_hal_capture_set_decode_trace(
+        set_,
+        iree_make_const_byte_span(aligned.data(),
+                                  (iree_host_size_t)Info().result_length),
+        partitions.size(), partitions.data(), &flags));
+    EXPECT_EQ(flags, IREE_HAL_CAPTURE_RESULT_FLAG_NONE)
+        << "another collector used the trace hardware";
+    uint64_t longest = 0;
+    iree_device_size_t end = 0;
+    for (size_t i = 0; i < partitions.size(); ++i) {
+      const iree_hal_capture_trace_partition_t& partition = partitions[i];
+      SCOPED_TRACE(partition.ordinal);
+      EXPECT_EQ(partition.flags, IREE_HAL_CAPTURE_TRACE_PARTITION_FLAG_NONE);
+      EXPECT_EQ(partition.dropped_count, 0u);
+      if (i) {
+        EXPECT_GT(partition.ordinal, partitions[i - 1].ordinal);
+      }
+      EXPECT_GE(partition.offset, end);
+      end = partition.offset + partition.length;
+      EXPECT_LE(end, Info().result_length);
+      longest = std::max<uint64_t>(longest, partition.length);
+    }
+    return longest;
   }
 
   const iree_hal_capture_set_info_t& Info() const {
@@ -548,6 +612,78 @@ TEST_P(CommandBufferCaptureTest, StableClocks) {
   ASSERT_NO_FATAL_FAILURE(End(command_buffer));
   ASSERT_NO_FATAL_FAILURE(Execute(command_buffer, output, results));
   ASSERT_NO_FATAL_FAILURE(ExpectResult(results, 0, 512));
+}
+
+TEST_P(CommandBufferCaptureTest, UnknownTraceSelectionIsNotFound) {
+  ASSERT_NO_FATAL_FAILURE(SelectTrace());
+  if (IsSkipped()) {
+    return;
+  }
+  EXPECT_FALSE(iree_string_view_is_empty(Info().trace.format));
+  EXPECT_GT(Info().trace.partition_count, 0u);
+  const iree_string_pair_t selection =
+      iree_make_cstring_pair("no such selection", "0");
+  const iree_hal_capture_set_params_t params = {
+      .kind = IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE,
+      .trace = {.selections = {.count = 1, .pairs = &selection}},
+  };
+  iree_hal_capture_set_t* capture_set = nullptr;
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_NOT_FOUND,
+      iree_hal_capture_set_create(family_, &params, &capture_set));
+  EXPECT_EQ(capture_set, nullptr);
+}
+
+// The stream follows the enclosed work: nothing, then enough subgroups to
+// reach every compute unit.
+TEST_P(CommandBufferCaptureTest, TracesTheEnclosedWork) {
+  static constexpr uint32_t kCounts[] = {0, 4096};
+  ASSERT_NO_FATAL_FAILURE(SelectTrace());
+  if (IsSkipped()) {
+    return;
+  }
+  Ref<iree_hal_buffer_t> output, results;
+  IREE_ASSERT_OK(CreateZeroedDeviceBuffer(3 * 4096 * 4, output.out()));
+  ASSERT_NO_FATAL_FAILURE(AllocateResults(2, results.out()));
+  Ref<iree_hal_command_buffer_t> command_buffer;
+  ASSERT_NO_FATAL_FAILURE(
+      Begin(IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT, command_buffer.out()));
+  const iree_hal_capture_flags_t flags =
+      indirect() ? IREE_HAL_CAPTURE_FLAG_OPTIONAL_TARGET
+                 : IREE_HAL_CAPTURE_FLAG_NONE;
+  for (uint32_t i = 0; i < 2; ++i) {
+    ASSERT_NO_FATAL_FAILURE(Dispatch(command_buffer, output, 4096, 4096));
+    IREE_ASSERT_OK(iree_hal_command_buffer_begin_capture(
+        command_buffer, set_, ResultRef(results, i), flags));
+    if (kCounts[i]) {
+      ASSERT_NO_FATAL_FAILURE(Dispatch(command_buffer, output, 0, kCounts[i]));
+    }
+    IREE_ASSERT_OK(iree_hal_command_buffer_end_capture(command_buffer));
+    ASSERT_NO_FATAL_FAILURE(Dispatch(command_buffer, output, 8192, 4096));
+  }
+  ASSERT_NO_FATAL_FAILURE(End(command_buffer));
+
+  std::vector<uint32_t> expected(3 * 4096);
+  for (uint32_t i = 0; i < expected.size(); ++i) {
+    expected[i] = i % 4096;
+  }
+  for (int i = 0; i < 2; ++i) {
+    IREE_ASSERT_OK(iree_hal_buffer_map_fill(results, 0, 2 * Stride(), &kGuard,
+                                            sizeof(kGuard)));
+    ASSERT_NO_FATAL_FAILURE(Execute(command_buffer, output, results));
+    EXPECT_EQ(ReadBufferData<uint32_t>(output), expected);
+    const uint64_t idle = LongestStream(results, 0);
+    const uint64_t busy = LongestStream(results, 1);
+    EXPECT_GT(busy, idle + 1024);
+  }
+  if (indirect()) {
+    IREE_ASSERT_OK(iree_hal_buffer_map_fill(results, 0, 2 * Stride(), &kGuard,
+                                            sizeof(kGuard)));
+    ASSERT_NO_FATAL_FAILURE(Execute(command_buffer, output, nullptr));
+    EXPECT_TRUE(IsUntouched(ReadResult(results, 0)));
+    EXPECT_TRUE(IsUntouched(ReadResult(results, 1)));
+    EXPECT_EQ(ReadBufferData<uint32_t>(output), expected);
+  }
 }
 
 CTS_REGISTER_EXECUTABLE_COMMAND_BUFFER_TEST_SUITE(CommandBufferCaptureTest);

@@ -130,6 +130,14 @@ iree_status_t iree_hal_amd_gpu_command_inputs_add_optional_binding(
 iree_status_t iree_hal_amd_gpu_command_inputs_add_binding_switch(
     iree_hal_amd_gpu_command_inputs_t* inputs, uint32_t binding_slot,
     uint32_t bound, uint32_t unbound, uint32_t* out_value);
+
+// Registers the 4 KiB page number of the address |address_value|, which an
+// earlier call of this recording returned. A page number leaves room above it,
+// so a fixup can add the fields that share a register with an address's high
+// bits. An unbound optional address has page number zero.
+iree_status_t iree_hal_amd_gpu_command_inputs_add_page_number(
+    iree_hal_amd_gpu_command_inputs_t* inputs, uint32_t address_value,
+    uint32_t* out_value);
 iree_status_t iree_hal_amd_gpu_command_inputs_add_image(
     iree_hal_amd_gpu_command_inputs_t* inputs, const uint64_t* addresses,
     uint32_t* out_value);
@@ -146,8 +154,8 @@ void iree_hal_amd_gpu_command_inputs_seal(
 
 // Returns whether every input is a captured address with an immutable prepared
 // memory view. Called during sealing, never during submission. Table bindings,
-// queue-specific images, lengths, switches, and cooperative state do not
-// qualify.
+// queue-specific images, lengths, switches, page numbers, and cooperative state
+// do not qualify.
 bool iree_hal_amd_gpu_command_inputs_are_fixed_addresses(
     const iree_hal_amd_gpu_command_inputs_t* inputs);
 

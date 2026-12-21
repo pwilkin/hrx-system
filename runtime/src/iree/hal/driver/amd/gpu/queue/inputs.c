@@ -13,6 +13,7 @@ enum {
   IREE_HAL_AMD_GPU_INPUT_LENGTH = 3,
   IREE_HAL_AMD_GPU_INPUT_COOPERATIVE_STATE = 4,
   IREE_HAL_AMD_GPU_INPUT_SWITCH = 5,
+  IREE_HAL_AMD_GPU_INPUT_PAGE_NUMBER = 6,
   // Requirement bits: queue and program sites, then the logical length.
   IREE_HAL_AMD_GPU_BINDING_LENGTH = 1u << 2,
   // Sites used only while the slot has a buffer, shifted like required sites.
@@ -25,22 +26,23 @@ enum {
 // requirements; publication reads each source exactly once. Byte offsets belong
 // to immutable GPU fixups, not to a per-command host relocation list.
 typedef struct iree_hal_amd_gpu_command_input_t {
-  // Buffer/image pointer or binding ordinal, zero for cooperative state.
+  // Buffer/image pointer, binding ordinal, or the entry whose page is taken.
+  // Zero for cooperative state.
   uintptr_t key;
   // Largest displacement used by any fixup consuming this address. A switch
   // stores its bound value in the high half and its unbound value in the low.
   uint64_t maximum_offset;
   // Smallest whole-range displacement, or UINT64_MAX for a required address.
   uint64_t minimum_offset;
-  // Direct, binding, image-base, binding-length, cooperative-state, or switch
-  // input.
+  // Direct, binding, image-base, binding-length, cooperative-state, switch, or
+  // page-number input.
   uint8_t kind;
   // Scalar control base alignment masks: default mode low nibble, INCOMPATIBLE
   // high. Public control offsets are naturally aligned, so both require residue
   // zero.
   uint8_t control_alignment;
-  // Queue/program native site, ignored for image, length, state, and switch
-  // inputs.
+  // Queue/program native site, ignored for image, length, state, switch, and
+  // page-number inputs.
   uint16_t site;
   // Prepared direct-buffer native slot, unused for other kinds.
   iree_hal_buffer_native_binding_slot_t slot;
@@ -366,6 +368,19 @@ iree_status_t iree_hal_amd_gpu_command_inputs_add_length(
   return iree_hal_amd_gpu_command_input(inputs, input, out_value);
 }
 
+iree_status_t iree_hal_amd_gpu_command_inputs_add_page_number(
+    iree_hal_amd_gpu_command_inputs_t* inputs, uint32_t address_value,
+    uint32_t* out_value) {
+  IREE_ASSERT(address_value >= inputs->value_base &&
+              address_value - inputs->value_base < inputs->count);
+  const iree_hal_amd_gpu_command_input_t input = {
+      .key = address_value - inputs->value_base,
+      .kind = IREE_HAL_AMD_GPU_INPUT_PAGE_NUMBER,
+      .alignment = 1,
+      .minimum_offset = UINT64_MAX};
+  return iree_hal_amd_gpu_command_input(inputs, input, out_value);
+}
+
 iree_status_t iree_hal_amd_gpu_command_inputs_add_image(
     iree_hal_amd_gpu_command_inputs_t* inputs, const uint64_t* addresses,
     uint32_t* out_value) {
@@ -526,6 +541,9 @@ iree_status_t iree_hal_amd_gpu_command_inputs_write(
     } else if (input->kind == IREE_HAL_AMD_GPU_INPUT_SWITCH) {
       value = bindings[input->key].buffer ? input->maximum_offset >> 32
                                           : (uint32_t)input->maximum_offset;
+    } else if (input->kind == IREE_HAL_AMD_GPU_INPUT_PAGE_NUMBER) {
+      // The address was registered first, so its value is already resolved.
+      value = values[input->key] >> 12;
     } else if (input->kind == IREE_HAL_AMD_GPU_INPUT_BINDING &&
                !bindings[input->key].buffer) {
       // Capture admits an empty slot only for optional bindings.

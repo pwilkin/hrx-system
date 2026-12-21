@@ -622,6 +622,7 @@ static void iree_hal_amd_gpu_pm4_commit_samples(
       storage + iree_hal_amd_gpu_profile_captures_offset(operation);
   for (uint32_t i = 0; i < capture_count; ++i) {
     iree_hal_amd_gpu_pm4_capture_result_reset(
+        queue->sampling,
         results + (uint64_t)i * queue->sampling->result_length);
   }
   iree_hal_amd_gpu_byte_storage_pool_commit(queue->samples, end,

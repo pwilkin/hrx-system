@@ -7,6 +7,7 @@
 #include "iree/hal/driver/amd/gpu/capture.h"
 
 #include <errno.h>
+#include <string.h>
 
 #include "iree/hal/driver/amd/status.h"
 
@@ -161,7 +162,7 @@ iree_status_t iree_hal_amd_gpu_capture_service_query_counters(
   return status;
 }
 
-// Allocates the ownership word for the device's first set.
+// Allocates the ownership range for the device's first set.
 static iree_status_t iree_hal_amd_gpu_capture_service_acquire_ownership(
     iree_hal_amd_gpu_capture_service_t* service, uint64_t* out_address) {
   iree_hal_amd_gpu_context_t* context = service->context;
@@ -170,15 +171,17 @@ static iree_status_t iree_hal_amd_gpu_capture_service_acquire_ownership(
   if (!service->ownership_address) {
     uint64_t address = 0;
     status = iree_hal_amd_fabric_memory_allocate(
-        context->api, service->control, sizeof(uint64_t), 64,
-        context->event_sink, &service->ownership, NULL);
+        context->api, service->control,
+        IREE_HAL_AMD_GPU_PM4_CAPTURE_OWNERSHIP_LENGTH, 64, context->event_sink,
+        &service->ownership, NULL);
     if (iree_status_is_ok(status)) {
       status = IREE_HAL_AMD_STATUS_FROM_AMDF(
           context->api->memory_query_address(service->ownership.handle, 0,
                                              AMDF_MEMORY_ADDRESS_GPU, &address),
           "query capture ownership address");
       if (iree_status_is_ok(status)) {
-        *(uint64_t*)service->ownership.contents.data = 0;
+        memset(service->ownership.contents.data, 0,
+               IREE_HAL_AMD_GPU_PM4_CAPTURE_OWNERSHIP_LENGTH);
         service->ownership_address = address;
       } else {
         iree_hal_amd_fabric_memory_deinitialize(
@@ -233,7 +236,7 @@ typedef struct iree_hal_amd_gpu_capture_set_t {
   iree_hal_amd_gpu_pm4_capture_program_t* program;
   // Whether this set counts as a user of the service's clock lease.
   bool holds_clocks;
-  // Placement of each counter's values.
+  // Placement of each counter's values. Empty for a trace.
   iree_hal_capture_set_counter_t counters[];
 } iree_hal_amd_gpu_capture_set_t;
 
@@ -254,8 +257,8 @@ static void iree_hal_amd_gpu_capture_set_destroy(iree_hal_capture_set_t* base) {
   IREE_TRACE_ZONE_END(z0);
 }
 
-// Plans |params| into the set's program and counter placement.
-static iree_status_t iree_hal_amd_gpu_capture_set_plan(
+// Plans the counters of |params| into the set's program and value placement.
+static iree_status_t iree_hal_amd_gpu_capture_set_plan_counters(
     iree_hal_amd_gpu_capture_set_t* set,
     const iree_hal_capture_set_params_t* params) {
   iree_hal_amd_gpu_capture_service_t* service = set->service;
@@ -293,6 +296,119 @@ static iree_status_t iree_hal_amd_gpu_capture_set_plan(
   return iree_ok_status();
 }
 
+// Applies the named choices of |params| to |out_selection|.
+static iree_status_t iree_hal_amd_gpu_capture_parse_trace(
+    const iree_hal_capture_trace_params_t* params,
+    amdf_gpu_trace_selection_t* out_selection) {
+  enum { IREE_HAL_AMD_GPU_CAPTURE_TRACE_DEFAULT_LENGTH = 16 * 1024 * 1024 };
+  *out_selection = (amdf_gpu_trace_selection_t){
+      .type = AMDF_STRUCTURE_TYPE_GPU_TRACE_SELECTION,
+      .structure_size = sizeof(*out_selection),
+      .workgroup_processor = AMDF_GPU_TRACE_PROCESSOR_FIRST_ACTIVE,
+      .engine_byte_length = IREE_HAL_AMD_GPU_CAPTURE_TRACE_DEFAULT_LENGTH,
+  };
+  if (params->partition_length > AMDF_GPU_TRACE_MAXIMUM_ENGINE_BYTE_LENGTH) {
+    return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
+                            "trace partition of %" PRIdsz
+                            " bytes exceeds the hardware limit of %" PRIu64,
+                            params->partition_length,
+                            AMDF_GPU_TRACE_MAXIMUM_ENGINE_BYTE_LENGTH);
+  }
+  if (params->partition_length) {
+    out_selection->engine_byte_length = iree_max(
+        iree_device_align(params->partition_length,
+                          AMDF_GPU_TRACE_ENGINE_BYTE_LENGTH_GRANULARITY),
+        AMDF_GPU_TRACE_MINIMUM_ENGINE_BYTE_LENGTH);
+  }
+  const struct {
+    iree_string_view_t name;
+    uint32_t* value;
+  } fields[] = {
+      {IREE_SV("shader_engine_mask"), &out_selection->shader_engine_mask},
+      {IREE_SV("workgroup_processor"), &out_selection->workgroup_processor},
+      {IREE_SV("simd"), &out_selection->simd},
+  };
+  for (iree_host_size_t i = 0; i < params->selections.count; ++i) {
+    const iree_string_pair_t* selection = &params->selections.pairs[i];
+    uint32_t* target = NULL;
+    for (iree_host_size_t j = 0; j < IREE_ARRAYSIZE(fields); ++j) {
+      if (iree_string_view_equal(selection->key, fields[j].name)) {
+        target = fields[j].value;
+      }
+    }
+    if (!target) {
+      return iree_make_status(
+          IREE_STATUS_NOT_FOUND,
+          "AMD GPU traces have no selection `%.*s`; expected "
+          "`shader_engine_mask`, `workgroup_processor` or `simd`",
+          (int)selection->key.size, selection->key.data);
+    }
+    if (!iree_string_view_atoi_uint32(selection->value, target)) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "trace selection `%.*s` needs an unsigned integer, not `%.*s`",
+          (int)selection->key.size, selection->key.data,
+          (int)selection->value.size, selection->value.data);
+    }
+  }
+  return iree_ok_status();
+}
+
+// Plans the trace of |params| into the set's program.
+static iree_status_t iree_hal_amd_gpu_capture_set_plan_trace(
+    iree_hal_amd_gpu_capture_set_t* set,
+    const iree_hal_capture_set_params_t* params) {
+  iree_hal_amd_gpu_capture_service_t* service = set->service;
+  if (service->api->extension_version <
+      AMDF_GPU_PROFILING_EXTENSION_VERSION_2) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "the native provider has no thread traces");
+  }
+  amdf_gpu_trace_selection_t selection;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_amd_gpu_capture_parse_trace(&params->trace, &selection));
+  amdf_gpu_trace_layout_t layout = {
+      .type = AMDF_STRUCTURE_TYPE_GPU_TRACE_LAYOUT,
+      .structure_size = sizeof(layout),
+  };
+  IREE_RETURN_IF_ERROR(IREE_HAL_AMD_STATUS_FROM_AMDF(
+      service->api->device_query_trace_layout(service->context->device,
+                                              &selection, &layout),
+      "device_query_trace_layout"));
+  uint64_t ownership_address = 0;
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_capture_service_acquire_ownership(
+      service, &ownership_address));
+  return iree_hal_amd_gpu_pm4_capture_program_create_trace(
+      service->api, &layout, ownership_address, set->host_allocator,
+      &set->program);
+}
+
+// Returns the public facts of a planned |set|.
+static iree_hal_capture_set_info_t iree_hal_amd_gpu_capture_set_describe(
+    const iree_hal_amd_gpu_capture_set_t* set,
+    const iree_hal_capture_set_params_t* params) {
+  const iree_hal_amd_gpu_pm4_capture_program_t* program = set->program;
+  iree_hal_capture_set_info_t info = {
+      .kind = params->kind,
+      .flags = params->flags,
+      .counter_count = params->counter_count,
+      .counters = set->counters,
+      .result_length = program->result_length,
+      .result_alignment = program->result_alignment,
+  };
+  if (program->is_trace) {
+    info.trace = (iree_hal_capture_trace_info_t){
+        .format = IREE_SV("amdgpu_att"),
+        .partition_count = program->trace.engine_count,
+        .is_verified =
+            (program->trace.flags & AMDF_GPU_TRACE_LAYOUT_FLAG_VERIFIED) != 0,
+    };
+  } else {
+    info.value_count = program->counters.value_count;
+  }
+  return info;
+}
+
 iree_status_t iree_hal_amd_gpu_capture_set_create(
     iree_hal_amd_gpu_capture_service_t* service,
     const iree_hal_queue_family_t* queue_family,
@@ -314,7 +430,10 @@ iree_status_t iree_hal_amd_gpu_capture_set_create(
       (void**)&set));
   set->host_allocator = host_allocator;
   set->service = service;
-  iree_status_t status = iree_hal_amd_gpu_capture_set_plan(set, params);
+  iree_status_t status =
+      params->kind == IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE
+          ? iree_hal_amd_gpu_capture_set_plan_trace(set, params)
+          : iree_hal_amd_gpu_capture_set_plan_counters(set, params);
   // Clocks change the whole device, so nothing else may fail after this.
   if (iree_status_is_ok(status) &&
       (params->flags & IREE_HAL_CAPTURE_SET_FLAG_STABLE_CLOCKS)) {
@@ -322,14 +441,8 @@ iree_status_t iree_hal_amd_gpu_capture_set_create(
     set->holds_clocks = iree_status_is_ok(status);
   }
   if (iree_status_is_ok(status)) {
-    const iree_hal_capture_set_info_t info = {
-        .flags = params->flags,
-        .counter_count = params->counter_count,
-        .counters = set->counters,
-        .value_count = set->program->layout.value_count,
-        .result_length = set->program->result_length,
-        .result_alignment = IREE_HAL_AMD_GPU_PM4_CAPTURE_RESULT_ALIGNMENT,
-    };
+    const iree_hal_capture_set_info_t info =
+        iree_hal_amd_gpu_capture_set_describe(set, params);
     iree_hal_capture_set_initialize(
         queue_family, &info, &iree_hal_amd_gpu_capture_set_vtable, &set->base);
     *out_capture_set = &set->base;
@@ -362,8 +475,43 @@ static iree_status_t iree_hal_amd_gpu_capture_set_decode(
   return iree_ok_status();
 }
 
+static iree_status_t iree_hal_amd_gpu_capture_set_decode_trace(
+    const iree_hal_capture_set_t* base, iree_const_byte_span_t result,
+    iree_hal_capture_trace_partition_t* out_partitions,
+    iree_hal_capture_result_flags_t* out_flags) {
+  const iree_hal_amd_gpu_pm4_capture_program_t* program =
+      iree_hal_amd_gpu_capture_set_program(base);
+  amdf_gpu_trace_result_t engines[AMDF_GPU_TRACE_LAYOUT_ENGINE_CAPACITY];
+  bool contended = false;
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_capture_program_decode_trace(
+      program, result.data, engines, &contended));
+  if (contended) {
+    *out_flags |= IREE_HAL_CAPTURE_RESULT_FLAG_CONTENDED;
+  }
+  for (uint32_t i = 0; i < program->trace.engine_count; ++i) {
+    const amdf_gpu_trace_result_flags_t flags = engines[i].flags;
+    out_partitions[i] = (iree_hal_capture_trace_partition_t){
+        .ordinal = program->trace.engines[i].shader_engine,
+        .offset = program->trace.engines[i].byte_offset,
+        .length = engines[i].byte_length,
+        .dropped_count = engines[i].dropped_count,
+    };
+    if (flags & AMDF_GPU_TRACE_RESULT_FLAG_BUFFER_FULL) {
+      out_partitions[i].flags |=
+          IREE_HAL_CAPTURE_TRACE_PARTITION_FLAG_TRUNCATED;
+    }
+    if (!(flags & AMDF_GPU_TRACE_RESULT_FLAG_FINISHED) ||
+        (flags & AMDF_GPU_TRACE_RESULT_FLAG_WRITE_ERROR)) {
+      out_partitions[i].flags |=
+          IREE_HAL_CAPTURE_TRACE_PARTITION_FLAG_INCOMPLETE;
+    }
+  }
+  return iree_ok_status();
+}
+
 static const iree_hal_capture_set_vtable_t iree_hal_amd_gpu_capture_set_vtable =
     {
         .destroy = iree_hal_amd_gpu_capture_set_destroy,
         .decode = iree_hal_amd_gpu_capture_set_decode,
+        .decode_trace = iree_hal_amd_gpu_capture_set_decode_trace,
 };

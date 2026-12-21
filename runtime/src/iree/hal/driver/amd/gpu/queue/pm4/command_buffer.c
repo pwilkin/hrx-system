@@ -89,7 +89,7 @@ typedef struct iree_hal_amd_gpu_pm4_command_buffer_t {
   iree_arena_block_pool_t resource_blocks;
   // Retained buffers/executables, or NULL for explicitly unretained recordings.
   iree_hal_resource_set_t* resources;
-  // Counter capture state, untouched by recordings without an interval.
+  // Capture state, untouched by recordings without an interval.
   struct {
     // Retained capture sets in every recording mode, or NULL without any.
     iree_hal_resource_set_t* sets;
@@ -569,17 +569,25 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_buffer_advise_buffer(
 // Appends one address replacement without retaining a host record for the
 // operation. Both halves read the same dense input and overwrite complete
 // words.
-static iree_status_t iree_hal_amd_gpu_pm4_command_pointer(
-    iree_hal_amd_gpu_pm4_command_buffer_t* buffer, bool data, uint32_t offset,
-    uint32_t value, uint64_t displacement, bool private_data) {
+static iree_status_t iree_hal_amd_gpu_pm4_command_fixup(
+    iree_hal_amd_gpu_pm4_command_buffer_t* buffer, uint32_t offset,
+    uint32_t value, uint64_t addend, uint32_t shift,
+    iree_hal_amd_gpu_recording_fixup_flags_t flags) {
   // Preserve the producer's source classification without reading back the
   // device-resident fixup table. Dispatch IDs and profile samples vary per use;
   // external input stability is established when the recording is sealed.
   buffer->program->invariant_fixups &=
       value == IREE_HAL_AMD_GPU_PM4_VALUE_INSTANCE ||
       value >= iree_hal_amd_gpu_pm4_command_first_input(buffer);
-  return iree_hal_amd_gpu_recording_fixup(
-      &buffer->recording.storage, offset, value, displacement, 0,
+  return iree_hal_amd_gpu_recording_fixup(&buffer->recording.storage, offset,
+                                          value, addend, shift, flags);
+}
+
+static iree_status_t iree_hal_amd_gpu_pm4_command_pointer(
+    iree_hal_amd_gpu_pm4_command_buffer_t* buffer, bool data, uint32_t offset,
+    uint32_t value, uint64_t displacement, bool private_data) {
+  return iree_hal_amd_gpu_pm4_command_fixup(
+      buffer, offset, value, displacement, 0,
       (data ? IREE_HAL_AMD_GPU_RECORDING_FIXUP_TARGET_DATA : 0) |
           (private_data ? IREE_HAL_AMD_GPU_RECORDING_FIXUP_ADDEND_DATA : 0) |
           IREE_HAL_AMD_GPU_RECORDING_FIXUP_WIDE);
@@ -677,10 +685,23 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_capture_sequence(
       &buffer->recording, sequence->word_count, out_offset, &words));
   memcpy(words, sequence->words, sequence->word_count * sizeof(*words));
   for (uint32_t i = 0; i < sequence->fixup_count; ++i) {
-    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_pointer(
-        buffer, false, *out_offset + sequence->fixups[i].word_offset * 4,
-        address_value, address_offset + sequence->fixups[i].byte_offset,
-        false));
+    const amdf_gpu_trace_relocation_t* fixup = &sequence->fixups[i];
+    const uint32_t offset = *out_offset + fixup->word_offset * 4;
+    uint64_t addend = address_offset + fixup->byte_offset;
+    uint32_t value = address_value;
+    uint32_t shift = fixup->shift;
+    if (fixup->base) {
+      // The base goes above the shifted-out bits of the addend. Page numbers
+      // leave room for it there, and both the result and the native offsets
+      // are page aligned.
+      IREE_ASSERT(shift >= 12 && !(addend & 4095));
+      IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_command_inputs_add_page_number(
+          &buffer->inputs, address_value, &value));
+      shift -= 12;
+      addend = (addend >> 12) + ((uint64_t)fixup->base << shift);
+    }
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_fixup(
+        buffer, offset, value, addend, shift, 0));
   }
   return iree_ok_status();
 }
@@ -730,14 +751,14 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_begin_capture(
   if (flags & IREE_HAL_CAPTURE_FLAG_OPTIONAL_TARGET) {
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_command_inputs_add_optional_binding(
         &buffer->inputs, target, IREE_HAL_AMD_GPU_PM4_SITE_QUEUE,
-        program->result_length, IREE_HAL_AMD_GPU_PM4_CAPTURE_RESULT_ALIGNMENT,
+        program->result_length, program->result_alignment,
         &buffer->capture.address_value));
     buffer->capture.optional_slot = target.buffer_slot;
   } else {
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_command_inputs_add_binding(
         &buffer->inputs, target, IREE_HAL_AMD_GPU_PM4_SITE_QUEUE,
-        program->result_length, IREE_HAL_AMD_GPU_PM4_CAPTURE_RESULT_ALIGNMENT,
-        false, &buffer->capture.address_value));
+        program->result_length, program->result_alignment, false,
+        &buffer->capture.address_value));
     buffer->capture.optional_slot = UINT32_MAX;
   }
   buffer->capture.address_offset = target.offset;

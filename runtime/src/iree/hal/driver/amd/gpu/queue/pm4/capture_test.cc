@@ -69,12 +69,58 @@ amdf_status_t AMDF_CALL Decode(const amdf_gpu_counter_layout_t* layout,
   return AMDF_STATUS_OK;
 }
 
+// Two engines behind one page of records. The second address-dependent DWORD
+// shares its word with a field above the page number.
+constexpr amdf_gpu_trace_relocation_t kTraceRelocations[] = {
+    {1, 12, 0, 0, 4096},
+    {2, 44, 0x20000, 0, 4096},
+    {4, 0, 0, 0, 16},
+    {5, 32, 0, 0, 16},
+};
+
+amdf_status_t AMDF_CALL EncodeTrace(const amdf_gpu_trace_layout_t* layout,
+                                    amdf_gpu_trace_sequence_t sequence,
+                                    uint64_t address, uint32_t word_capacity,
+                                    uint32_t* out_words) {
+  EXPECT_EQ(address, 0u);
+  EXPECT_EQ(word_capacity, layout->sequences[sequence].word_count);
+  for (uint32_t i = 0; i < word_capacity; ++i) {
+    out_words[i] = Marker(sequence, i);
+  }
+  return AMDF_STATUS_OK;
+}
+
+amdf_status_t AMDF_CALL QueryTraceRelocations(
+    const amdf_gpu_trace_layout_t* layout, amdf_gpu_trace_sequence_t sequence,
+    uint32_t capacity, amdf_gpu_trace_relocation_t* out_relocations) {
+  EXPECT_EQ(capacity, layout->sequences[sequence].relocation_count);
+  std::copy_n(kTraceRelocations, capacity, out_relocations);
+  return AMDF_STATUS_OK;
+}
+
+// Reports the address and the record words it received.
+amdf_status_t AMDF_CALL DecodeTrace(const amdf_gpu_trace_layout_t* layout,
+                                    uint64_t address, const void* storage,
+                                    uint32_t result_capacity,
+                                    amdf_gpu_trace_result_t* out_results) {
+  EXPECT_EQ(result_capacity, layout->engine_count);
+  for (uint32_t i = 0; i < layout->engine_count; ++i) {
+    out_results[i] = {};
+    out_results[i].byte_length = address;
+    memcpy(&out_results[i].flags, (const uint8_t*)storage + 16 * i, 4);
+  }
+  return AMDF_STATUS_OK;
+}
+
 // Executes the memory effects of the packets this layer adds. Native marker
 // words are not packets, so callers pass the ranges around them.
 class Memory {
  public:
-  Memory(uint64_t* ownership, std::vector<uint64_t>* record)
-      : ownership_(ownership), record_(record) {}
+  Memory(uint64_t (*ownership)[16], uint64_t record_address,
+         std::vector<uint64_t>* record)
+      : ownership_(ownership),
+        record_address_(record_address),
+        record_(record) {}
 
   void Execute(const uint32_t* words, const uint32_t* end) {
     while (words < end) {
@@ -96,15 +142,17 @@ class Memory {
  private:
   uint64_t* Word(const uint32_t* pair) {
     const uint64_t address = pair[0] | ((uint64_t)pair[1] << 32);
-    if (address == kOwnershipAddress) {
-      return ownership_;
+    if (address >= kOwnershipAddress &&
+        address < kOwnershipAddress + sizeof(*ownership_)) {
+      return *ownership_ + (address - kOwnershipAddress) / 8;
     }
-    EXPECT_GE(address, kResultAddress);
-    EXPECT_LT(address, kResultAddress + record_->size() * 8);
-    return record_->data() + (address - kResultAddress) / 8;
+    EXPECT_GE(address, record_address_);
+    EXPECT_LT(address, record_address_ + record_->size() * 8);
+    return record_->data() + (address - record_address_) / 8;
   }
 
-  uint64_t* ownership_;
+  uint64_t (*ownership_)[16];
+  uint64_t record_address_;
   std::vector<uint64_t>* record_;
 };
 
@@ -146,13 +194,13 @@ class CaptureTest : public ::testing::Test {
 
   void Begin() {
     const std::vector<uint32_t> words = Emit(program_->begin);
-    Memory(&ownership_, &record_)
+    Memory(&ownership_, kResultAddress, &record_)
         .Execute(words.data(), words.data() + words.size() - 21);
   }
 
   void End() {
     const std::vector<uint32_t> words = Emit(program_->end);
-    Memory(&ownership_, &record_)
+    Memory(&ownership_, kResultAddress, &record_)
         .Execute(words.data() + 17, words.data() + words.size());
   }
 
@@ -164,8 +212,9 @@ class CaptureTest : public ::testing::Test {
   amdf_gpu_counter_layout_t layout_ = {};
   // Real program under test.
   iree_hal_amd_gpu_pm4_capture_program_t* program_ = nullptr;
-  // Device ownership word shared by all intervals.
-  uint64_t ownership_ = 0;
+  // Device ownership range shared by all intervals. Counters use word 0 and
+  // traces word 8.
+  uint64_t ownership_[16] = {};
   // Host view of one result record.
   std::vector<uint64_t> record_;
 };
@@ -206,18 +255,18 @@ TEST_F(CaptureTest, SkipHeaderCoversEveryWord) {
     EXPECT_TRUE(std::is_sorted(sequence->fixups,
                                sequence->fixups + sequence->fixup_count,
                                [](const auto& a, const auto& b) {
-                                 return a.word_offset + 1 < b.word_offset;
+                                 return a.word_offset < b.word_offset;
                                }));
   }
 }
 
 TEST_F(CaptureTest, ExclusiveIntervalDecodes) {
   Begin();
-  EXPECT_EQ(ownership_, kResultAddress);
+  EXPECT_EQ(ownership_[0], kResultAddress);
   const uint64_t samples[] = {5, 6, 7, 15, 26, 37};
   memcpy(Bytes(48), samples, sizeof(samples));
   End();
-  EXPECT_EQ(ownership_, 0u);
+  EXPECT_EQ(ownership_[0], 0u);
   uint64_t values[3] = {};
   bool contended = true;
   IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_decode(
@@ -231,7 +280,7 @@ TEST_F(CaptureTest, ExclusiveIntervalDecodes) {
 TEST_F(CaptureTest, OverlappingIntervalsAreContended) {
   uint64_t values[3] = {};
   // Another interval was still open when this one began.
-  ownership_ = UINT64_C(0x9000);
+  ownership_[0] = UINT64_C(0x9000);
   Begin();
   End();
   bool contended = false;
@@ -240,9 +289,9 @@ TEST_F(CaptureTest, OverlappingIntervalsAreContended) {
   EXPECT_TRUE(contended);
   // Another interval began, and possibly ended, inside this one.
   for (uint64_t owner : {UINT64_C(0x9000), UINT64_C(0)}) {
-    ownership_ = 0;
+    ownership_[0] = 0;
     Begin();
-    ownership_ = owner;
+    ownership_[0] = owner;
     End();
     contended = false;
     IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_decode(
@@ -303,6 +352,140 @@ TEST_F(CaptureTest, RejectsSequencesBeyondOneNop) {
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_RESOURCE_EXHAUSTED,
       iree_hal_amd_gpu_pm4_capture_program_create(
+          &api_, &layout_, kOwnershipAddress, iree_allocator_system(), &other));
+  EXPECT_EQ(other, nullptr);
+}
+
+class TraceCaptureTest : public ::testing::Test {
+ protected:
+  // The storage ends where the high page bits change.
+  static constexpr uint64_t kTraceAddress = (UINT64_C(3) << 44) - 4096;
+  static constexpr uint32_t kStorageLength = 3 * 4096;
+
+  void SetUp() override {
+    api_.trace_layout_encode = EncodeTrace;
+    api_.trace_layout_query_relocations = QueryTraceRelocations;
+    api_.trace_layout_decode = DecodeTrace;
+    layout_.storage_byte_length = kStorageLength;
+    layout_.engine_byte_length = 4096;
+    layout_.address_alignment = 4096;
+    layout_.engine_count = 2;
+    layout_.engines[1] = {1, 2, 8192};
+    layout_.sequences[AMDF_GPU_TRACE_SEQUENCE_START] = {8, 4};
+    layout_.sequences[AMDF_GPU_TRACE_SEQUENCE_STOP] = {7, 2};
+    IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_create_trace(
+        &api_, &layout_, kOwnershipAddress, iree_allocator_system(),
+        &program_));
+    record_.resize(program_->result_length / 8);
+  }
+
+  void TearDown() override {
+    iree_hal_amd_gpu_pm4_capture_program_free(program_);
+  }
+
+  static std::vector<uint32_t> Emit(
+      const iree_hal_amd_gpu_pm4_capture_sequence_t& sequence) {
+    std::vector<uint32_t> words(sequence.word_count);
+    iree_hal_amd_gpu_pm4_capture_sequence_emit(&sequence, kTraceAddress,
+                                               words.data());
+    return words;
+  }
+
+  void Begin() {
+    const std::vector<uint32_t> words = Emit(program_->begin);
+    Memory(&ownership_, kTraceAddress, &record_)
+        .Execute(words.data(), words.data() + words.size() - 8);
+  }
+
+  void End() {
+    const std::vector<uint32_t> words = Emit(program_->end);
+    Memory(&ownership_, kTraceAddress, &record_)
+        .Execute(words.data() + 7, words.data() + words.size());
+  }
+
+  // Native table with recognizable sequences.
+  amdf_gpu_profiling_api_t api_ = {};
+  // Plan of two engines.
+  amdf_gpu_trace_layout_t layout_ = {};
+  // Real program under test.
+  iree_hal_amd_gpu_pm4_capture_program_t* program_ = nullptr;
+  // Device ownership range shared by all intervals.
+  uint64_t ownership_[16] = {};
+  // Host view of one result record.
+  std::vector<uint64_t> record_;
+};
+
+TEST_F(TraceCaptureTest, StorageComesFirstAndKeepsItsAlignment) {
+  EXPECT_EQ(program_->result_alignment, 4096u);
+  EXPECT_EQ(program_->header_offset, kStorageLength);
+  EXPECT_EQ(program_->result_length, kStorageLength + 32);
+}
+
+TEST_F(TraceCaptureTest, SharedRegisterWordsKeepTheirOtherFields) {
+  const std::vector<uint32_t> words = Emit(program_->begin);
+  const uint32_t* start = words.data() + words.size() - 8;
+  const uint64_t buffer = kTraceAddress + 4096;
+  EXPECT_EQ(start[0], Marker(AMDF_GPU_TRACE_SEQUENCE_START, 0));
+  EXPECT_EQ(start[1], (uint32_t)(buffer >> 12));
+  EXPECT_EQ(start[2], 0x20003u);
+  EXPECT_EQ(start[3], Marker(AMDF_GPU_TRACE_SEQUENCE_START, 3));
+  EXPECT_EQ(start[4], (uint32_t)(kTraceAddress + 16));
+  EXPECT_EQ(start[5], (uint32_t)((kTraceAddress + 16) >> 32));
+}
+
+TEST_F(TraceCaptureTest, IntervalsUseTheirOwnOwnershipWord) {
+  // An open counter interval is no contention for a trace.
+  ownership_[0] = UINT64_C(0x9000);
+  Begin();
+  EXPECT_EQ(ownership_[8], kTraceAddress);
+  End();
+  EXPECT_EQ(ownership_[8], 0u);
+  EXPECT_EQ(ownership_[0], UINT64_C(0x9000));
+  amdf_gpu_trace_result_t results[2] = {};
+  bool contended = true;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_decode_trace(
+      program_, record_.data(), results, &contended));
+  EXPECT_FALSE(contended);
+  // The native decoder receives the address the hardware used.
+  EXPECT_EQ(results[1].byte_length, kTraceAddress);
+
+  Begin();
+  ownership_[8] = UINT64_C(0x9000);
+  End();
+  IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_decode_trace(
+      program_, record_.data(), results, &contended));
+  EXPECT_TRUE(contended);
+}
+
+TEST_F(TraceCaptureTest, ForeignCollectorOnOneEngineIsContended) {
+  Begin();
+  End();
+  const uint32_t flags = AMDF_GPU_TRACE_RESULT_FLAG_FOREIGN_STATE;
+  memcpy((uint8_t*)record_.data() + 16, &flags, sizeof(flags));
+  amdf_gpu_trace_result_t results[2] = {};
+  bool contended = false;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_decode_trace(
+      program_, record_.data(), results, &contended));
+  EXPECT_TRUE(contended);
+}
+
+TEST_F(TraceCaptureTest, ResetForgetsTheRecord) {
+  Begin();
+  End();
+  iree_hal_amd_gpu_pm4_capture_result_reset(program_, record_.data());
+  amdf_gpu_trace_result_t results[2] = {};
+  bool contended = false;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DATA_LOSS,
+                        iree_hal_amd_gpu_pm4_capture_program_decode_trace(
+                            program_, record_.data(), results, &contended));
+}
+
+TEST_F(TraceCaptureTest, RejectsRecordsBeyond32BitOffsets) {
+  layout_.storage_byte_length = UINT64_C(1) << 32;
+  iree_hal_amd_gpu_pm4_capture_program_t* other = nullptr;
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_OUT_OF_RANGE,
+      iree_hal_amd_gpu_pm4_capture_program_create_trace(
           &api_, &layout_, kOwnershipAddress, iree_allocator_system(), &other));
   EXPECT_EQ(other, nullptr);
 }
