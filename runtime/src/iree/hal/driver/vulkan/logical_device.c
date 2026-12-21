@@ -22,6 +22,7 @@
 #include "iree/hal/driver/vulkan/allocator.h"
 #include "iree/hal/driver/vulkan/buffer.h"
 #include "iree/hal/driver/vulkan/builtins.h"
+#include "iree/hal/driver/vulkan/capture.h"
 #include "iree/hal/driver/vulkan/command_buffer.h"
 #include "iree/hal/driver/vulkan/debug_utils.h"
 #include "iree/hal/driver/vulkan/device_options.h"
@@ -125,6 +126,9 @@ struct iree_hal_vulkan_logical_device_t {
 
   // Device-owned built-in pipelines used by queue command polyfills.
   iree_hal_vulkan_builtins_t builtins;
+
+  // Native profiling lock shared by the device's capture sets.
+  iree_hal_vulkan_profiling_lock_t profiling_lock;
 
   // Canonical queue inventory and internal sparse-binding queue.
   struct {
@@ -551,6 +555,7 @@ static void iree_hal_vulkan_logical_device_destroy(
   iree_hal_device_spec_release(device->device_spec);
   iree_arena_block_pool_deinitialize(&device->command_buffer_block_pool);
   iree_slim_mutex_deinitialize(&device->profile.clock_alignment.mutex);
+  iree_hal_vulkan_profiling_lock_deinitialize(&device->profiling_lock);
   iree_allocator_free_aligned(host_allocator, device);
 
   IREE_TRACE_ZONE_END(z0);
@@ -1027,6 +1032,42 @@ static iree_status_t iree_hal_vulkan_logical_device_create_command_buffer(
       out_command_buffer);
 }
 
+static iree_status_t iree_hal_vulkan_logical_device_query_capture_counters(
+    iree_hal_device_t* base_device, const iree_hal_queue_family_t* queue_family,
+    iree_host_size_t capacity, iree_hal_capture_counter_info_t* out_counters,
+    iree_host_size_t* out_count) {
+  const iree_hal_vulkan_logical_device_t* device =
+      iree_hal_vulkan_logical_device_cast(base_device);
+  const iree_hal_vulkan_queue_family_t* family =
+      (const iree_hal_vulkan_queue_family_t*)queue_family;
+  return iree_hal_vulkan_capture_query_counters(
+      &device->physical_device, family->native_family_index, capacity,
+      out_counters, out_count);
+}
+
+static iree_status_t iree_hal_vulkan_logical_device_create_capture_set(
+    iree_hal_device_t* base_device, const iree_hal_queue_family_t* queue_family,
+    const iree_hal_capture_set_params_t* params,
+    iree_hal_capture_set_t** out_capture_set) {
+  iree_hal_vulkan_logical_device_t* device =
+      iree_hal_vulkan_logical_device_cast(base_device);
+  const iree_hal_vulkan_queue_family_t* family =
+      (const iree_hal_vulkan_queue_family_t*)queue_family;
+  const iree_hal_vulkan_capture_device_t capture_device = {
+      .instance_syms = &device->instance.syms,
+      .syms = &device->syms,
+      .physical_device = &device->physical_device,
+      .logical_device = device->logical_device,
+      .profiling_lock = &device->profiling_lock,
+      .allows_multiple_pools = iree_all_bits_set(
+          device->enabled_features.general,
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS),
+  };
+  return iree_hal_vulkan_capture_set_create(
+      &capture_device, queue_family, family->native_family_index, params,
+      device->host_allocator, out_capture_set);
+}
+
 static iree_status_t iree_hal_vulkan_logical_device_load_executable(
     iree_hal_device_t* base_device, const iree_hal_queue_family_t* queue_family,
     const iree_hal_executable_target_t* target,
@@ -1359,6 +1400,7 @@ static iree_status_t iree_hal_vulkan_logical_device_create(
   iree_status_t status =
       iree_hal_vulkan_libvulkan_copy(libvulkan, &device->libvulkan);
   if (iree_status_is_ok(status)) {
+    iree_hal_vulkan_profiling_lock_initialize(&device->profiling_lock);
     iree_slim_mutex_initialize(&device->profile.clock_alignment.mutex);
     iree_hal_vulkan_profile_clock_alignment_reset(
         &device->profile.clock_alignment);
@@ -1931,6 +1973,9 @@ static const iree_hal_device_vtable_t iree_hal_vulkan_logical_device_vtable = {
     .create_channel = iree_hal_vulkan_logical_device_create_channel,
     .create_command_buffer =
         iree_hal_vulkan_logical_device_create_command_buffer,
+    .query_capture_counters =
+        iree_hal_vulkan_logical_device_query_capture_counters,
+    .create_capture_set = iree_hal_vulkan_logical_device_create_capture_set,
     .load_executable = iree_hal_vulkan_logical_device_load_executable,
     .import_file = iree_hal_vulkan_logical_device_import_file,
     .create_semaphore = iree_hal_vulkan_logical_device_create_semaphore,

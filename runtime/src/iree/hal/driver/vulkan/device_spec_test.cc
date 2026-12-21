@@ -359,6 +359,8 @@ TEST(DeviceSpecTest, CommandTimestampsRequireComparableQueueClock) {
     bool addresses;
     // Expected advertised command timestamp capabilities.
     iree_hal_queue_family_spec_flags_t expected;
+    // Whether dispatches can be captured, which is unrelated to timestamps.
+    bool captures = false;
   };
   constexpr auto kDirect = IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_TIMESTAMPS;
   constexpr auto kBoth =
@@ -371,6 +373,8 @@ TEST(DeviceSpecTest, CommandTimestampsRequireComparableQueueClock) {
       {VK_QUEUE_COMPUTE_BIT, 0, 1.0f, true, true, 0},
       {VK_QUEUE_COMPUTE_BIT, 64, 0.0f, true, true, 0},
       {VK_QUEUE_TRANSFER_BIT, 64, 1.0f, true, true, 0},
+      {VK_QUEUE_COMPUTE_BIT, 0, 1.0f, true, true,
+       IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_CAPTURES, true},
   };
   for (const auto& entry : cases) {
     SCOPED_TRACE(&entry - cases);
@@ -381,6 +385,7 @@ TEST(DeviceSpecTest, CommandTimestampsRequireComparableQueueClock) {
         .flags = entry.queue_flags,
         .timestamp_valid_bits = entry.valid_bits,
         .queue_count = 1,
+        .supports_captures = entry.captures,
     };
     uint32_t queue_index = 0;
     iree_hal_vulkan_device_plan_t plan = {

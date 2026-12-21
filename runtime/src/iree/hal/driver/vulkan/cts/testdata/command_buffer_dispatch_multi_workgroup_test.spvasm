@@ -1,0 +1,78 @@
+; Each workgroup writes its workgroup ID to the corresponding output element.
+; Workgroups have one workitem.
+               OpCapability Shader
+               OpCapability Int64
+               OpCapability PhysicalStorageBufferAddresses
+               OpMemoryModel PhysicalStorageBuffer64 GLSL450
+               OpEntryPoint GLCompute %main "main" %root %gl_WorkGroupID
+               OpExecutionMode %main LocalSize 1 1 1
+               OpName %main "main"
+               OpName %AddressTable "AddressTable"
+               OpMemberName %AddressTable 0 "address"
+               OpName %Root "Root"
+               OpMemberName %Root 0 "binding_table_address"
+               OpMemberName %Root 1 "constants_address"
+               OpMemberName %Root 2 "binding_base"
+               OpMemberName %Root 3 "constant_base"
+               OpMemberName %Root 4 "flags"
+               OpMemberName %Root 5 "reserved0"
+               OpName %root "root"
+               OpName %OutputBuffer "OutputBuffer"
+               OpMemberName %OutputBuffer 0 "value"
+               OpName %gl_WorkGroupID "gl_WorkGroupID"
+               OpModuleProcessed "iree.vulkan.bda.v1[main]"
+               OpDecorate %_runtimearr_ulong ArrayStride 8
+               OpDecorate %AddressTable Block
+               OpMemberDecorate %AddressTable 0 NonWritable
+               OpMemberDecorate %AddressTable 0 Offset 0
+               OpDecorate %Root Block
+               OpMemberDecorate %Root 0 Offset 0
+               OpMemberDecorate %Root 1 Offset 8
+               OpMemberDecorate %Root 2 Offset 16
+               OpMemberDecorate %Root 3 Offset 20
+               OpMemberDecorate %Root 4 Offset 24
+               OpMemberDecorate %Root 5 Offset 28
+               OpDecorate %_runtimearr_uint ArrayStride 4
+               OpDecorate %OutputBuffer Block
+               OpMemberDecorate %OutputBuffer 0 NonReadable
+               OpMemberDecorate %OutputBuffer 0 Offset 0
+               OpDecorate %gl_WorkGroupID BuiltIn WorkgroupId
+       %void = OpTypeVoid
+    %void_fn = OpTypeFunction %void
+      %ulong = OpTypeInt 64 0
+       %uint = OpTypeInt 32 0
+     %v3uint = OpTypeVector %uint 3
+     %uint_0 = OpConstant %uint 0
+     %uint_2 = OpConstant %uint 2
+%_runtimearr_ulong = OpTypeRuntimeArray %ulong
+%AddressTable = OpTypeStruct %_runtimearr_ulong
+%_ptr_PhysicalStorageBuffer_AddressTable = OpTypePointer PhysicalStorageBuffer %AddressTable
+%_ptr_PhysicalStorageBuffer_ulong = OpTypePointer PhysicalStorageBuffer %ulong
+%_runtimearr_uint = OpTypeRuntimeArray %uint
+%OutputBuffer = OpTypeStruct %_runtimearr_uint
+%_ptr_PhysicalStorageBuffer_OutputBuffer = OpTypePointer PhysicalStorageBuffer %OutputBuffer
+%_ptr_PhysicalStorageBuffer_uint = OpTypePointer PhysicalStorageBuffer %uint
+       %Root = OpTypeStruct %ulong %ulong %uint %uint %uint %uint
+%_ptr_PushConstant_Root = OpTypePointer PushConstant %Root
+%_ptr_PushConstant_ulong = OpTypePointer PushConstant %ulong
+%_ptr_PushConstant_uint = OpTypePointer PushConstant %uint
+       %root = OpVariable %_ptr_PushConstant_Root PushConstant
+%_ptr_Input_v3uint = OpTypePointer Input %v3uint
+%_ptr_Input_uint = OpTypePointer Input %uint
+%gl_WorkGroupID = OpVariable %_ptr_Input_v3uint Input
+       %main = OpFunction %void None %void_fn
+      %entry = OpLabel
+  %table_ptr = OpAccessChain %_ptr_PushConstant_ulong %root %uint_0
+%table_address = OpLoad %ulong %table_ptr
+      %table = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_AddressTable %table_address
+   %base_ptr = OpAccessChain %_ptr_PushConstant_uint %root %uint_2
+       %base = OpLoad %uint %base_ptr
+%output_address_ptr = OpAccessChain %_ptr_PhysicalStorageBuffer_ulong %table %uint_0 %base
+%output_address = OpLoad %ulong %output_address_ptr Aligned 8
+     %output = OpConvertUToPtr %_ptr_PhysicalStorageBuffer_OutputBuffer %output_address
+     %id_ptr = OpAccessChain %_ptr_Input_uint %gl_WorkGroupID %uint_0
+         %id = OpLoad %uint %id_ptr
+  %value_ptr = OpAccessChain %_ptr_PhysicalStorageBuffer_uint %output %uint_0 %id
+               OpStore %value_ptr %id Aligned 4
+               OpReturn
+               OpFunctionEnd

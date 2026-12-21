@@ -220,6 +220,38 @@ class PhysicalDeviceSnapshotBuilder {
         VK_TRUE;
   }
 
+  // Requires that all queue families were added. |scopes| holds the scopes of
+  // each family's counters.
+  void EnablePerformanceQueries(
+      const std::vector<std::vector<VkPerformanceCounterScopeKHR>>& scopes,
+      bool multiple_pools = true) {
+    snapshot_.available_extensions |=
+        IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY;
+    snapshot_.performance_query_features.performanceCounterQueryPools = VK_TRUE;
+    snapshot_.performance_query_features.performanceCounterMultipleQueryPools =
+        multiple_pools;
+    snapshot_.features12.hostQueryReset = VK_TRUE;
+    ASSERT_EQ(scopes.size(), queue_families_.size());
+    performance_counters_.resize(scopes.size());
+    performance_counter_lists_.resize(scopes.size());
+    for (size_t i = 0; i < scopes.size(); ++i) {
+      for (VkPerformanceCounterScopeKHR scope : scopes[i]) {
+        VkPerformanceCounterKHR counter = {};
+        counter.sType = VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_KHR;
+        counter.scope = scope;
+        performance_counters_[i].push_back(counter);
+      }
+      performance_counter_lists_[i].count =
+          static_cast<uint32_t>(scopes[i].size());
+      performance_counter_lists_[i].counters = performance_counters_[i].data();
+    }
+    snapshot_.performance_counters = performance_counter_lists_.data();
+  }
+
+  void DisableHostQueryReset() {
+    snapshot_.features12.hostQueryReset = VK_FALSE;
+  }
+
   const iree_hal_vulkan_physical_device_snapshot_t* snapshot() const {
     return &snapshot_;
   }
@@ -234,6 +266,13 @@ class PhysicalDeviceSnapshotBuilder {
 
   // Backing storage for snapshot_.queue_families.
   std::vector<VkQueueFamilyProperties2> queue_families_;
+
+  // Counters of each queue family.
+  std::vector<std::vector<VkPerformanceCounterKHR>> performance_counters_;
+
+  // Backing storage for snapshot_.performance_counters.
+  std::vector<iree_hal_vulkan_performance_counter_list_t>
+      performance_counter_lists_;
 };
 
 static iree_hal_vulkan_device_options_t DefaultDeviceOptions() {
@@ -700,6 +739,126 @@ TEST(DevicePlanTest, OwnedCreateEnablesMemoryBudgetWhenAvailable) {
                         IREE_HAL_VULKAN_DEVICE_EXTENSION_EXT_MEMORY_BUDGET));
   EXPECT_TRUE(PlanContainsExtension(
       plan, IREE_HAL_VULKAN_EXT_MEMORY_BUDGET_EXTENSION_NAME));
+}
+
+TEST(DevicePlanTest, CapturesNeedCommandScopeCountersOnAComputeFamily) {
+  PhysicalDeviceSnapshotBuilder builder;
+  builder.AddQueueFamily(VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT, 1);
+  builder.AddQueueFamily(VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1);
+  builder.AddQueueFamily(VK_QUEUE_TRANSFER_BIT, 1);
+  builder.AddQueueFamily(VK_QUEUE_COMPUTE_BIT, 1);
+  const auto kCommand = VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_KHR;
+  const auto kCommandBuffer = VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_BUFFER_KHR;
+  builder.EnablePerformanceQueries({
+      {kCommandBuffer, kCommand},
+      {kCommandBuffer, VK_PERFORMANCE_COUNTER_SCOPE_RENDER_PASS_KHR},
+      {kCommand},
+      {},
+  });
+  const bool expected[] = {true, false, false, false};
+
+  iree_hal_vulkan_device_options_t options = DefaultDeviceOptions();
+  ScopedDevicePlan plan;
+  IREE_ASSERT_OK(iree_hal_vulkan_device_plan_initialize_for_create(
+      builder.snapshot(), &options, IREE_HAL_VULKAN_REQUEST_FLAG_NONE,
+      NoFeatures(), &plan));
+  EXPECT_TRUE(
+      PlanContainsExtension(plan, VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME));
+  EXPECT_TRUE(iree_all_bits_set(
+      plan.enabled_features.general,
+      IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS |
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS));
+  EXPECT_TRUE(plan.enabled_features12.hostQueryReset);
+  for (iree_host_size_t i = 0; i < plan.queue_inventory.family_count; ++i) {
+    const auto& family = plan.queue_inventory.families[i];
+    ASSERT_LT(family.native_family_index, IREE_ARRAYSIZE(expected));
+    EXPECT_EQ(family.supports_captures, expected[family.native_family_index])
+        << "family " << family.native_family_index;
+  }
+
+  iree_hal_vulkan_device_plan_t copied_plan = plan;
+  VkDeviceCreateInfo create_info;
+  iree_hal_vulkan_device_plan_make_create_info(&copied_plan, &create_info);
+  EXPECT_EQ(&copied_plan.enabled_performance_query_features,
+            copied_plan.enabled_features13.pNext);
+  EXPECT_TRUE(copied_plan.enabled_performance_query_features
+                  .performanceCounterQueryPools);
+}
+
+TEST(DevicePlanTest, CapturesNeedQueriesTheHostCanReset) {
+  PhysicalDeviceSnapshotBuilder builder;
+  builder.AddQueueFamily(VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1);
+  builder.EnablePerformanceQueries({{VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_KHR}},
+                                   /*multiple_pools=*/false);
+  const auto kPools =
+      IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS;
+  const auto kMultiplePools =
+      IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS;
+  iree_hal_vulkan_device_options_t options = DefaultDeviceOptions();
+  {
+    ScopedDevicePlan plan;
+    IREE_ASSERT_OK(iree_hal_vulkan_device_plan_initialize_for_create(
+        builder.snapshot(), &options, IREE_HAL_VULKAN_REQUEST_FLAG_NONE,
+        NoFeatures(), &plan));
+    EXPECT_EQ(plan.enabled_features.general & (kPools | kMultiplePools),
+              kPools);
+    EXPECT_TRUE(plan.queue_inventory.families[0].supports_captures);
+  }
+  builder.DisableHostQueryReset();
+  {
+    ScopedDevicePlan plan;
+    IREE_ASSERT_OK(iree_hal_vulkan_device_plan_initialize_for_create(
+        builder.snapshot(), &options, IREE_HAL_VULKAN_REQUEST_FLAG_NONE,
+        NoFeatures(), &plan));
+    EXPECT_FALSE(
+        PlanContainsExtension(plan, VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME));
+    EXPECT_FALSE(iree_any_bit_set(plan.enabled_features.general, kPools));
+    EXPECT_FALSE(plan.queue_inventory.families[0].supports_captures);
+  }
+  ScopedDevicePlan plan;
+  IREE_EXPECT_STATUS_IS(
+      StatusCode::kUnavailable,
+      iree_hal_vulkan_device_plan_initialize_for_create(
+          builder.snapshot(), &options, IREE_HAL_VULKAN_REQUEST_FLAG_NONE,
+          GeneralFeatures(kPools), &plan));
+}
+
+TEST(DevicePlanTest, WrapCapturesOnlyWithEnabledPerformanceQueries) {
+  PhysicalDeviceSnapshotBuilder builder;
+  builder.AddQueueFamily(VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 1);
+  builder.EnablePerformanceQueries(
+      {{VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_KHR}});
+  iree_hal_vulkan_device_options_t options = DefaultDeviceOptions();
+  iree_hal_vulkan_external_device_params_t params = DefaultExternalParams();
+  params.compute_queue_set.queue_family_index = 0;
+  params.compute_queue_set.queue_indices = 1ull << 0;
+  {
+    ScopedDevicePlan plan;
+    IREE_ASSERT_OK(iree_hal_vulkan_device_plan_initialize_for_wrap(
+        builder.snapshot(), &options, &params, &plan));
+    EXPECT_FALSE(plan.queue_inventory.families[0].supports_captures);
+  }
+  params.enabled_features.general |=
+      IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS;
+  {
+    ScopedDevicePlan plan;
+    IREE_EXPECT_STATUS_IS(StatusCode::kFailedPrecondition,
+                          iree_hal_vulkan_device_plan_initialize_for_wrap(
+                              builder.snapshot(), &options, &params, &plan));
+  }
+  params.enabled_extensions |=
+      IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY;
+  {
+    ScopedDevicePlan plan;
+    IREE_ASSERT_OK(iree_hal_vulkan_device_plan_initialize_for_wrap(
+        builder.snapshot(), &options, &params, &plan));
+    EXPECT_TRUE(plan.queue_inventory.families[0].supports_captures);
+  }
+  builder.DisableHostQueryReset();
+  ScopedDevicePlan plan;
+  IREE_EXPECT_STATUS_IS(StatusCode::kFailedPrecondition,
+                        iree_hal_vulkan_device_plan_initialize_for_wrap(
+                            builder.snapshot(), &options, &params, &plan));
 }
 
 TEST(DevicePlanTest, WorkgroupLayoutRequiresAdvertisedAndEnabledFeatures) {

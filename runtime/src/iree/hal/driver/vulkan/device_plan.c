@@ -300,6 +300,12 @@ static iree_status_t iree_hal_vulkan_device_plan_select_extensions(
           snapshot,
           IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT,
           VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME, plan));
+  if (iree_hal_vulkan_physical_device_has_performance_queries(snapshot)) {
+    IREE_RETURN_IF_ERROR(
+        iree_hal_vulkan_device_plan_enable_extension_if_available(
+            snapshot, IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY,
+            VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME, plan));
+  }
   if (!iree_all_bits_set(
           plan->enabled_extensions,
           IREE_HAL_VULKAN_DEVICE_EXTENSION_EXT_SHADER_ATOMIC_FLOAT)) {
@@ -416,6 +422,31 @@ static iree_status_t iree_hal_vulkan_device_plan_resolve_queue_coordinates(
   return iree_ok_status();
 }
 
+// Returns true if captures can be recorded for a queue family with |plan|'s
+// enabled features.
+static bool iree_hal_vulkan_device_plan_queue_family_supports_captures(
+    const iree_hal_vulkan_physical_device_snapshot_t* snapshot,
+    const iree_hal_vulkan_device_plan_t* plan, uint32_t family_index) {
+  if (!iree_all_bits_set(
+          plan->enabled_features.general,
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS) ||
+      !iree_all_bits_set(snapshot->queue_families[family_index]
+                             .queueFamilyProperties.queueFlags,
+                         VK_QUEUE_COMPUTE_BIT) ||
+      !snapshot->performance_counters) {
+    return false;
+  }
+  const iree_hal_vulkan_performance_counter_list_t* list =
+      &snapshot->performance_counters[family_index];
+  for (uint32_t i = 0; i < list->count; ++i) {
+    if (iree_hal_vulkan_performance_counter_has_command_scope(
+            &list->counters[i])) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static iree_status_t iree_hal_vulkan_device_plan_initialize_owned_queues(
     const iree_hal_vulkan_physical_device_snapshot_t* snapshot,
     iree_hal_vulkan_device_plan_t* plan) {
@@ -459,6 +490,9 @@ static iree_status_t iree_hal_vulkan_device_plan_initialize_owned_queues(
         .timestamp_valid_bits = properties->timestampValidBits,
         .queue_count = properties->queueCount,
         .queue_offset = queue_offset,
+        .supports_captures =
+            iree_hal_vulkan_device_plan_queue_family_supports_captures(
+                snapshot, plan, family_index),
     };
     for (uint32_t queue_index = 0; queue_index < properties->queueCount;
          ++queue_index) {
@@ -1015,6 +1049,37 @@ iree_status_t iree_hal_vulkan_device_plan_initialize_for_create(
       .workgroupMemoryExplicitLayout16BitAccess = iree_all_bits_set(
       out_plan->enabled_features.general,
       IREE_HAL_VULKAN_FEATURE_ENABLE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_16BIT_ACCESS);
+  const bool performance_queries_available =
+      iree_hal_vulkan_physical_device_has_performance_queries(snapshot);
+  IREE_RETURN_IF_ERROR(
+      iree_hal_vulkan_device_plan_select_reported_general_feature(
+          required_features.general,
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS,
+          performance_queries_available,
+          "performanceCounterQueryPools with hostQueryReset",
+          &out_plan->enabled_features.general));
+  IREE_RETURN_IF_ERROR(
+      iree_hal_vulkan_device_plan_select_reported_general_feature(
+          required_features.general,
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS,
+          performance_queries_available &&
+              snapshot->performance_query_features
+                  .performanceCounterMultipleQueryPools,
+          "performanceCounterMultipleQueryPools",
+          &out_plan->enabled_features.general));
+  out_plan->enabled_performance_query_features =
+      (VkPhysicalDevicePerformanceQueryFeaturesKHR){
+          .sType =
+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PERFORMANCE_QUERY_FEATURES_KHR,
+          .performanceCounterQueryPools = iree_all_bits_set(
+              out_plan->enabled_features.general,
+              IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS),
+          .performanceCounterMultipleQueryPools = iree_all_bits_set(
+              out_plan->enabled_features.general,
+              IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS),
+      };
+  out_plan->enabled_features12.hostQueryReset =
+      out_plan->enabled_performance_query_features.performanceCounterQueryPools;
   const bool cooperative_matrix_available =
       iree_hal_vulkan_physical_device_has_extension(
           snapshot, IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_COOPERATIVE_MATRIX) &&
@@ -1243,6 +1308,22 @@ static iree_status_t iree_hal_vulkan_verify_external_enabled_features(
               snapshot->workgroup_memory_features
                   .workgroupMemoryExplicitLayout16BitAccess,
           "workgroupMemoryExplicitLayout16BitAccess"));
+  const bool performance_queries_available =
+      iree_hal_vulkan_physical_device_has_performance_queries(snapshot);
+  IREE_RETURN_IF_ERROR(
+      iree_hal_vulkan_device_plan_verify_external_reported_general_feature(
+          enabled_features.general,
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS,
+          performance_queries_available,
+          "performanceCounterQueryPools with hostQueryReset"));
+  IREE_RETURN_IF_ERROR(
+      iree_hal_vulkan_device_plan_verify_external_reported_general_feature(
+          enabled_features.general,
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS,
+          performance_queries_available &&
+              snapshot->performance_query_features
+                  .performanceCounterMultipleQueryPools,
+          "performanceCounterMultipleQueryPools"));
   const bool shader_bfloat16_extension_available =
       iree_hal_vulkan_physical_device_has_extension(
           snapshot, IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_SHADER_BFLOAT16);
@@ -1406,6 +1487,17 @@ static iree_status_t iree_hal_vulkan_verify_external_device_contract(
         IREE_STATUS_FAILED_PRECONDITION,
         "external Vulkan VkDevice enabled workgroupMemoryExplicitLayout "
         "without reporting VK_KHR_workgroup_memory_explicit_layout as enabled");
+  }
+  if (iree_any_bit_set(
+          external_device_params->enabled_features.general,
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS) &&
+      !iree_all_bits_set(
+          external_device_params->enabled_extensions,
+          IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY)) {
+    return iree_make_status(
+        IREE_STATUS_FAILED_PRECONDITION,
+        "external Vulkan VkDevice enabled performanceCounterQueryPools without "
+        "reporting VK_KHR_performance_query as enabled");
   }
   const iree_hal_vulkan_general_features_t shader_fma_features =
       IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FMA_FLOAT16 |
@@ -1627,6 +1719,9 @@ static iree_status_t iree_hal_vulkan_device_plan_initialize_wrapped_queues(
         .timestamp_valid_bits = properties->timestampValidBits,
         .queue_count = family_queue_count,
         .queue_offset = queue_offset,
+        .supports_captures =
+            iree_hal_vulkan_device_plan_queue_family_supports_captures(
+                snapshot, plan, family_index),
     };
     for (uint32_t queue_index = 0; queue_index < 64; ++queue_index) {
       if (!iree_any_bit_set(family_queue_masks[i], 1ull << queue_index)) {
@@ -1685,6 +1780,10 @@ iree_status_t iree_hal_vulkan_device_plan_initialize_for_wrap(
 static void iree_hal_vulkan_device_plan_refresh_feature_chain(
     iree_hal_vulkan_device_plan_t* plan) {
   void* feature_chain = NULL;
+  if (plan->enabled_performance_query_features.performanceCounterQueryPools) {
+    plan->enabled_performance_query_features.pNext = feature_chain;
+    feature_chain = &plan->enabled_performance_query_features;
+  }
   if (plan->enabled_workgroup_memory_features.workgroupMemoryExplicitLayout) {
     plan->enabled_workgroup_memory_features.pNext = feature_chain;
     feature_chain = &plan->enabled_workgroup_memory_features;

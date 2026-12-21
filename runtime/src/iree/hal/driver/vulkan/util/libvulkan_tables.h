@@ -107,6 +107,21 @@ IREE_HAL_VULKAN_INSTANCE_OPTIONAL_PFN(
          VkCooperativeMatrixPropertiesKHR* pProperties),
     ARGS(physicalDevice, pPropertyCount, pProperties))
 
+IREE_HAL_VULKAN_INSTANCE_OPTIONAL_PFN(
+    VkResult, vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR,
+    DECL(VkPhysicalDevice physicalDevice, uint32_t queueFamilyIndex,
+         uint32_t* pCounterCount, VkPerformanceCounterKHR* pCounters,
+         VkPerformanceCounterDescriptionKHR* pCounterDescriptions),
+    ARGS(physicalDevice, queueFamilyIndex, pCounterCount, pCounters,
+         pCounterDescriptions))
+
+IREE_HAL_VULKAN_INSTANCE_OPTIONAL_PFN(
+    void, vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR,
+    DECL(VkPhysicalDevice physicalDevice,
+         const VkQueryPoolPerformanceCreateInfoKHR* pPerformanceQueryCreateInfo,
+         uint32_t* pNumPasses),
+    ARGS(physicalDevice, pPerformanceQueryCreateInfo, pNumPasses))
+
 // Device-level entry points.
 
 IREE_HAL_VULKAN_DEVICE_PFN(void, vkDestroyDevice,
@@ -234,6 +249,11 @@ IREE_HAL_VULKAN_DEVICE_PFN(VkResult, vkGetQueryPoolResults,
                            ARGS(device, queryPool, firstQuery, queryCount,
                                 dataSize, pData, stride, flags))
 
+IREE_HAL_VULKAN_DEVICE_PFN(void, vkResetQueryPool,
+                           DECL(VkDevice device, VkQueryPool queryPool,
+                                uint32_t firstQuery, uint32_t queryCount),
+                           ARGS(device, queryPool, firstQuery, queryCount))
+
 IREE_HAL_VULKAN_DEVICE_PFN(
     VkResult, vkAllocateCommandBuffers,
     DECL(VkDevice device, const VkCommandBufferAllocateInfo* pAllocateInfo,
@@ -281,6 +301,17 @@ IREE_HAL_VULKAN_DEVICE_PFN(void, vkCmdResetQueryPool,
                                 uint32_t queryCount),
                            ARGS(commandBuffer, queryPool, firstQuery,
                                 queryCount))
+
+IREE_HAL_VULKAN_DEVICE_PFN(void, vkCmdBeginQuery,
+                           DECL(VkCommandBuffer commandBuffer,
+                                VkQueryPool queryPool, uint32_t query,
+                                VkQueryControlFlags flags),
+                           ARGS(commandBuffer, queryPool, query, flags))
+
+IREE_HAL_VULKAN_DEVICE_PFN(void, vkCmdEndQuery,
+                           DECL(VkCommandBuffer commandBuffer,
+                                VkQueryPool queryPool, uint32_t query),
+                           ARGS(commandBuffer, queryPool, query))
 
 IREE_HAL_VULKAN_DEVICE_PFN(void, vkCmdWriteTimestamp2,
                            DECL(VkCommandBuffer commandBuffer,
@@ -459,6 +490,14 @@ IREE_HAL_VULKAN_DEVICE_OPTIONAL_PFN(
          const VkCalibratedTimestampInfoEXT* pTimestampInfos,
          uint64_t* pTimestamps, uint64_t* pMaxDeviation),
     ARGS(device, timestampCount, pTimestampInfos, pTimestamps, pMaxDeviation))
+
+IREE_HAL_VULKAN_DEVICE_OPTIONAL_PFN(
+    VkResult, vkAcquireProfilingLockKHR,
+    DECL(VkDevice device, const VkAcquireProfilingLockInfoKHR* pInfo),
+    ARGS(device, pInfo))
+
+IREE_HAL_VULKAN_DEVICE_OPTIONAL_PFN(void, vkReleaseProfilingLockKHR,
+                                    DECL(VkDevice device), ARGS(device))
 
 #if defined(IREE_HAL_VULKAN_UNDEFINE_DEVICE_OPTIONAL_PFN)
 #undef IREE_HAL_VULKAN_DEVICE_OPTIONAL_PFN

@@ -13,6 +13,7 @@
 #include "iree/hal/driver/vulkan/allocator.h"
 #include "iree/hal/driver/vulkan/barrier.h"
 #include "iree/hal/driver/vulkan/buffer.h"
+#include "iree/hal/driver/vulkan/capture.h"
 #include "iree/hal/driver/vulkan/executable.h"
 #include "iree/hal/driver/vulkan/sparse_buffer.h"
 #include "iree/hal/utils/resource_set.h"
@@ -27,6 +28,8 @@ typedef enum iree_hal_vulkan_command_type_e {
   IREE_HAL_VULKAN_COMMAND_TYPE_BEGIN_DEBUG_GROUP = 6,
   IREE_HAL_VULKAN_COMMAND_TYPE_END_DEBUG_GROUP = 7,
   IREE_HAL_VULKAN_COMMAND_TYPE_TIMESTAMP = 8,
+  IREE_HAL_VULKAN_COMMAND_TYPE_BEGIN_CAPTURE = 9,
+  IREE_HAL_VULKAN_COMMAND_TYPE_END_CAPTURE = 10,
 } iree_hal_vulkan_command_type_t;
 
 typedef struct iree_hal_vulkan_command_t {
@@ -49,6 +52,15 @@ typedef struct iree_hal_vulkan_command_timestamp_t {
   // Private resolve slot for binding-relative delivery; unused for direct refs.
   uint32_t resolve_index;
 } iree_hal_vulkan_command_timestamp_t;
+
+typedef struct iree_hal_vulkan_command_begin_capture_t {
+  // Counters of the interval. Retained by capture_sets.
+  iree_hal_capture_set_t* capture_set;
+  // Target buffer reference captured during recording.
+  iree_hal_buffer_ref_t target_ref;
+  // HAL capture flags captured during recording.
+  iree_hal_capture_flags_t flags;
+} iree_hal_vulkan_command_begin_capture_t;
 
 typedef struct iree_hal_vulkan_command_fill_buffer_t {
   // Target buffer reference captured during recording.
@@ -219,6 +231,12 @@ typedef struct iree_hal_vulkan_command_buffer_t {
   // NULL only when the command buffer mode is UNRETAINED.
   iree_hal_resource_set_t* resource_set;
 
+  // Retained capture sets in every mode, or NULL without a capture interval.
+  iree_hal_resource_set_t* capture_sets;
+
+  // Set of the first capture interval, borrowed from capture_sets.
+  iree_hal_capture_set_t* first_capture_set;
+
   // Whether any recorded command directly names a HAL buffer.
   bool has_static_buffer_refs;
 
@@ -248,6 +266,9 @@ typedef struct iree_hal_vulkan_command_buffer_t {
 
   // Common indirect timestamp slot, or UINT32_MAX for mixed/direct targets.
   uint32_t timestamp_binding_slot;
+
+  // Number of capture intervals recorded.
+  uint32_t capture_count;
 
   // Whether a native command embeds buffer handles resolved from a binding
   // table. BDA shader bindings instead use republishable address storage.
@@ -349,6 +370,13 @@ static const iree_hal_vulkan_command_timestamp_t*
 iree_hal_vulkan_command_timestamp_payload(
     const iree_hal_vulkan_command_t* command) {
   return (const iree_hal_vulkan_command_timestamp_t*)
+      iree_hal_vulkan_command_buffer_const_command_payload(command);
+}
+
+static const iree_hal_vulkan_command_begin_capture_t*
+iree_hal_vulkan_command_begin_capture_payload(
+    const iree_hal_vulkan_command_t* command) {
+  return (const iree_hal_vulkan_command_begin_capture_t*)
       iree_hal_vulkan_command_buffer_const_command_payload(command);
 }
 
@@ -829,6 +857,8 @@ iree_hal_vulkan_command_buffer_profile_operation_type(
     }
     case IREE_HAL_VULKAN_COMMAND_TYPE_BEGIN_DEBUG_GROUP:
     case IREE_HAL_VULKAN_COMMAND_TYPE_END_DEBUG_GROUP:
+    case IREE_HAL_VULKAN_COMMAND_TYPE_BEGIN_CAPTURE:
+    case IREE_HAL_VULKAN_COMMAND_TYPE_END_CAPTURE:
       return IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_PROFILE_MARKER;
   }
   return IREE_HAL_PROFILE_COMMAND_OPERATION_TYPE_NONE;
@@ -958,8 +988,19 @@ static iree_status_t iree_hal_vulkan_command_buffer_profile_operation(
           &record.length);
       break;
     }
+    case IREE_HAL_VULKAN_COMMAND_TYPE_BEGIN_CAPTURE: {
+      const iree_hal_vulkan_command_begin_capture_t* begin_capture =
+          iree_hal_vulkan_command_begin_capture_payload(command);
+      record.flags |= iree_hal_vulkan_command_buffer_profile_binding_flags(
+          begin_capture->target_ref);
+      iree_hal_vulkan_command_buffer_profile_ref(
+          begin_capture->target_ref, &record.target_ordinal,
+          &record.target_offset, &record.length);
+      break;
+    }
     case IREE_HAL_VULKAN_COMMAND_TYPE_BEGIN_DEBUG_GROUP:
     case IREE_HAL_VULKAN_COMMAND_TYPE_END_DEBUG_GROUP:
+    case IREE_HAL_VULKAN_COMMAND_TYPE_END_CAPTURE:
       break;
   }
 
@@ -1316,8 +1357,10 @@ bool iree_hal_vulkan_command_buffer_native_replay_compatible(
   // A cached replay retains its source command buffer. Direct buffer references
   // would therefore keep allocation-pool reservations live after terminal
   // semaphore publication, when callers are allowed to destroy the pool.
+  // It would also keep capture sets alive and with them the profiling lock.
   return !command_buffer->has_binding_dependent_native_commands &&
-         !command_buffer->has_static_buffer_refs;
+         !command_buffer->has_static_buffer_refs &&
+         command_buffer->capture_count == 0;
 }
 
 void iree_hal_vulkan_command_buffer_timestamp_requirements(
@@ -1327,6 +1370,12 @@ void iree_hal_vulkan_command_buffer_timestamp_requirements(
       iree_hal_vulkan_command_buffer_cast(base_command_buffer);
   *out_query_count = command_buffer->timestamp_count;
   *out_resolve_count = command_buffer->indirect_timestamp_count;
+}
+
+uint32_t iree_hal_vulkan_command_buffer_capture_count(
+    iree_hal_command_buffer_t* base_command_buffer) {
+  return iree_hal_vulkan_command_buffer_cast(base_command_buffer)
+      ->capture_count;
 }
 
 iree_device_size_t iree_hal_vulkan_command_buffer_native_bda_publication_length(
@@ -2180,6 +2229,39 @@ static iree_status_t iree_hal_vulkan_command_buffer_record_timestamp_native(
   return iree_ok_status();
 }
 
+static iree_status_t iree_hal_vulkan_command_buffer_record_begin_capture_native(
+    const iree_hal_vulkan_device_syms_t* syms,
+    VkCommandBuffer native_command_buffer,
+    iree_hal_buffer_binding_table_t binding_table,
+    const iree_hal_vulkan_command_begin_capture_t* begin_capture,
+    iree_hal_vulkan_timestamp_recording_t* timestamps,
+    iree_hal_vulkan_capture_batch_t* captures) {
+  // The caller did not record the shader and copies that deliver timestamps, so
+  // the interval should not count those of earlier commands.
+  iree_hal_vulkan_timestamp_record_delivery(
+      syms, native_command_buffer, timestamps, (iree_hal_buffer_ref_t){0});
+
+  iree_hal_buffer_ref_t target_ref = {0};
+  const bool is_unbound =
+      iree_any_bit_set(begin_capture->flags,
+                       IREE_HAL_CAPTURE_FLAG_OPTIONAL_TARGET) &&
+      !binding_table.bindings[begin_capture->target_ref.buffer_slot].buffer;
+  if (!is_unbound) {
+    IREE_RETURN_IF_ERROR(iree_hal_vulkan_command_buffer_resolve_buffer_ref(
+        binding_table, begin_capture->target_ref, IREE_SV("capture target"),
+        &target_ref));
+    IREE_RETURN_IF_ERROR(iree_hal_buffer_validate_memory_type(
+        iree_hal_buffer_memory_type(target_ref.buffer),
+        IREE_HAL_MEMORY_TYPE_HOST_VISIBLE));
+    IREE_RETURN_IF_ERROR(iree_hal_buffer_validate_usage(
+        iree_hal_buffer_allowed_usage(target_ref.buffer),
+        IREE_HAL_BUFFER_USAGE_MAPPING_SCOPED));
+  }
+  return iree_hal_vulkan_capture_batch_record_begin(
+      captures, syms, native_command_buffer, begin_capture->capture_set,
+      target_ref);
+}
+
 static iree_status_t iree_hal_vulkan_command_buffer_record_atomic_native(
     const iree_hal_vulkan_device_syms_t* syms,
     const iree_hal_vulkan_builtins_t* builtins,
@@ -2307,6 +2389,7 @@ iree_status_t iree_hal_vulkan_command_buffer_record_native(
     const iree_hal_vulkan_command_buffer_bda_publication_t* bda_publication,
     iree_hal_vulkan_command_buffer_bda_binding_cache_t* bda_binding_cache,
     const iree_hal_vulkan_timestamp_state_t* timestamps,
+    iree_hal_vulkan_capture_batch_t* captures,
     const iree_hal_vulkan_command_buffer_profile_marker_t* profile_marker) {
   IREE_ASSERT_ARGUMENT(syms);
   IREE_ASSERT_ARGUMENT(debug_utils);
@@ -2450,6 +2533,16 @@ iree_status_t iree_hal_vulkan_command_buffer_record_native(
             syms, command_buffer->queue_flags, native_command_buffer,
             binding_table, iree_hal_vulkan_command_timestamp_payload(command),
             &timestamp_recording, &bda_recording_state, bda_binding_cache);
+        break;
+      case IREE_HAL_VULKAN_COMMAND_TYPE_BEGIN_CAPTURE:
+        status = iree_hal_vulkan_command_buffer_record_begin_capture_native(
+            syms, native_command_buffer, binding_table,
+            iree_hal_vulkan_command_begin_capture_payload(command),
+            &timestamp_recording, captures);
+        break;
+      case IREE_HAL_VULKAN_COMMAND_TYPE_END_CAPTURE:
+        iree_hal_vulkan_capture_batch_record_end(captures, syms,
+                                                 native_command_buffer);
         break;
       case IREE_HAL_VULKAN_COMMAND_TYPE_ATOMIC:
         status = iree_hal_vulkan_command_buffer_record_atomic_native(
@@ -2620,6 +2713,7 @@ static void iree_hal_vulkan_command_buffer_destroy(
   iree_allocator_t host_allocator = command_buffer->host_allocator;
   iree_hal_buffer_release(command_buffer->transfer_staging_buffer);
   iree_hal_resource_set_free(command_buffer->resource_set);
+  iree_hal_resource_set_free(command_buffer->capture_sets);
   iree_arena_deinitialize(&command_buffer->payload_arena);
   iree_allocator_free(host_allocator, command_buffer);
 }
@@ -2650,6 +2744,7 @@ static iree_status_t iree_hal_vulkan_command_buffer_end(
       iree_hal_vulkan_command_buffer_materialize_transfer_staging(
           command_buffer));
   iree_hal_resource_set_freeze(command_buffer->resource_set);
+  iree_hal_resource_set_freeze(command_buffer->capture_sets);
   command_buffer->state = IREE_HAL_VULKAN_COMMAND_BUFFER_STATE_ENDED;
   return iree_ok_status();
 }
@@ -2912,6 +3007,75 @@ static iree_status_t iree_hal_vulkan_command_buffer_timestamp(
       .resolve_index =
           target_ref.buffer ? 0 : command_buffer->indirect_timestamp_count++,
   };
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_vulkan_command_buffer_begin_capture(
+    iree_hal_command_buffer_t* base_command_buffer,
+    iree_hal_capture_set_t* capture_set, iree_hal_buffer_ref_t target_ref,
+    iree_hal_capture_flags_t flags) {
+  iree_hal_vulkan_command_buffer_t* command_buffer =
+      iree_hal_vulkan_command_buffer_cast(base_command_buffer);
+  IREE_RETURN_IF_ERROR(iree_hal_vulkan_command_buffer_validate_recording_state(
+      command_buffer, IREE_SV("begin_capture")));
+  if (command_buffer->capture_count == UINT32_MAX) {
+    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                            "Vulkan capture query count exceeds uint32_t");
+  }
+  if (command_buffer->first_capture_set &&
+      command_buffer->first_capture_set != capture_set &&
+      !iree_hal_vulkan_capture_set_allows_multiple_pools(capture_set)) {
+    return iree_make_status(
+        IREE_STATUS_UNIMPLEMENTED,
+        "Vulkan device does not support different capture sets in one command "
+        "buffer (performanceCounterMultipleQueryPools)");
+  }
+  if (!command_buffer->capture_sets) {
+    IREE_RETURN_IF_ERROR(
+        iree_hal_resource_set_allocate(command_buffer->payload_arena.block_pool,
+                                       &command_buffer->capture_sets));
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_resource_set_insert(
+      command_buffer->capture_sets, 1, &capture_set));
+  IREE_RETURN_IF_ERROR(iree_hal_vulkan_command_buffer_track_buffer_ref(
+      command_buffer, target_ref));
+  iree_host_size_t record_length = 0;
+  iree_host_size_t payload_offset = 0;
+  IREE_RETURN_IF_ERROR(iree_hal_vulkan_command_buffer_ensure_command_capacity(
+      command_buffer, sizeof(iree_hal_vulkan_command_begin_capture_t),
+      &record_length, &payload_offset));
+
+  void* payload = NULL;
+  iree_hal_vulkan_command_buffer_append_command(
+      command_buffer, IREE_HAL_VULKAN_COMMAND_TYPE_BEGIN_CAPTURE, record_length,
+      payload_offset, /*out_command=*/NULL, &payload);
+  *(iree_hal_vulkan_command_begin_capture_t*)payload =
+      (iree_hal_vulkan_command_begin_capture_t){
+          .capture_set = capture_set,
+          .target_ref = target_ref,
+          .flags = flags,
+      };
+  if (command_buffer->capture_count == 0) {
+    command_buffer->first_capture_set = capture_set;
+  }
+  ++command_buffer->capture_count;
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_vulkan_command_buffer_end_capture(
+    iree_hal_command_buffer_t* base_command_buffer) {
+  iree_hal_vulkan_command_buffer_t* command_buffer =
+      iree_hal_vulkan_command_buffer_cast(base_command_buffer);
+  IREE_RETURN_IF_ERROR(iree_hal_vulkan_command_buffer_validate_recording_state(
+      command_buffer, IREE_SV("end_capture")));
+
+  iree_host_size_t record_length = 0;
+  iree_host_size_t payload_offset = 0;
+  IREE_RETURN_IF_ERROR(iree_hal_vulkan_command_buffer_ensure_command_capacity(
+      command_buffer, /*payload_length=*/0, &record_length, &payload_offset));
+  iree_hal_vulkan_command_buffer_append_command(
+      command_buffer, IREE_HAL_VULKAN_COMMAND_TYPE_END_CAPTURE, record_length,
+      payload_offset, /*out_command=*/NULL, /*out_payload=*/NULL);
   return iree_ok_status();
 }
 
@@ -3325,6 +3489,8 @@ static const iree_hal_command_buffer_vtable_t
         .end_debug_group = iree_hal_vulkan_command_buffer_end_debug_group,
         .barrier = iree_hal_vulkan_command_buffer_barrier,
         .timestamp = iree_hal_vulkan_command_buffer_timestamp,
+        .begin_capture = iree_hal_vulkan_command_buffer_begin_capture,
+        .end_capture = iree_hal_vulkan_command_buffer_end_capture,
         .atomic_wait = iree_hal_vulkan_command_buffer_atomic_wait,
         .atomic_store = iree_hal_vulkan_command_buffer_atomic_store,
         .atomic_rmw = iree_hal_vulkan_command_buffer_atomic_rmw,

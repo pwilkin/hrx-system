@@ -286,6 +286,36 @@ iree_runtime_cc_test(
     ],
 )
 
+# RADV only has counters on its graphics-capable queue family. Each backend runs
+# in its own process because the first device that acquires the profiling lock
+# can keep it from other devices until it is destroyed.
+[
+    iree_runtime_cc_test(
+        name = "command_buffer_capture_%s_tests" % backend_name,
+        srcs = ["capture_testdata.cc"],
+        args = [
+            "--vulkan_dedicated_compute_queue=false",
+            "--gtest_filter=*/%s_spirv" % backend_name,
+        ],
+        tags = [
+            "vulkan_uses_vk_khr_buffer_device_address",
+        ],
+        deps = [
+            ":backends",
+            ":replay_cache_backends",
+            "//runtime/src/iree/hal",
+            "//runtime/src/iree/hal/cts/command_buffer:capture_test",
+            "//runtime/src/iree/hal/cts/util:registry",
+            "//runtime/src/iree/hal/cts/util:test_main",
+            "//runtime/src/iree/hal/driver/vulkan/cts/testdata:command_buffer_dispatch_multi_workgroup_test_c",
+        ],
+    )
+    for backend_name in [
+        "vulkan",
+        "vulkan_replay_cache",
+    ]
+]
+
 iree_runtime_cc_test(
     name = "command_buffer_stress_tests",
     tags = [

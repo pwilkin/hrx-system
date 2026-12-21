@@ -20,7 +20,7 @@ extern "C" {
 #define IREE_HAL_VULKAN_QUEUE_FAMILY_INVALID UINT32_MAX
 
 // Maximum recognized device extension names enabled during VkDevice creation.
-#define IREE_HAL_VULKAN_MAX_DEVICE_EXTENSION_NAMES 14
+#define IREE_HAL_VULKAN_MAX_DEVICE_EXTENSION_NAMES 15
 
 // Selected physical Vulkan queue identity and queue-family capabilities for
 // one logical queue role.
@@ -78,6 +78,10 @@ typedef struct iree_hal_vulkan_queue_family_plan_t {
 
   // Start of this family's native queue indices in the flat inventory.
   iree_host_size_t queue_offset;
+
+  // Whether performance queries on this family can enclose individual
+  // dispatches.
+  bool supports_captures;
 } iree_hal_vulkan_queue_family_plan_t;
 
 // Canonical inventory of every Vulkan queue provisioned for a logical device.
@@ -165,6 +169,10 @@ typedef struct iree_hal_vulkan_device_plan_t {
   // VK_EXT_shader_atomic_float2 features enabled during VkDevice creation.
   VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT
       enabled_shader_atomic_float2_features;
+
+  // VK_KHR_performance_query features enabled during VkDevice creation.
+  VkPhysicalDevicePerformanceQueryFeaturesKHR
+      enabled_performance_query_features;
 
   // Vulkan 1.1 features enabled during driver-owned VkDevice creation.
   VkPhysicalDeviceVulkan11Features enabled_features11;

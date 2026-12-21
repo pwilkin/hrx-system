@@ -76,6 +76,17 @@ TEST(ApiTest, RejectsSparseResidencyWithoutSparseBinding) {
       }));
 }
 
+TEST(ApiTest, RejectsMultipleQueryPoolsWithoutQueryPools) {
+  iree_hal_vulkan_features_t features = {};
+  features.general =
+      IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                        iree_hal_vulkan_features_validate(features));
+  features.general |=
+      IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS;
+  IREE_EXPECT_OK(iree_hal_vulkan_features_validate(features));
+}
+
 TEST(ApiTest, RecognizesOptionalDeviceExtensionNames) {
   const char* extension_names[] = {
       VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME,
@@ -130,6 +141,7 @@ TEST(ApiTest, RecognizesAllPublicDeviceExtensionNames) {
       IREE_HAL_VULKAN_KHR_SHADER_BFLOAT16_EXTENSION_NAME,
       VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME,
       VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME,
+      VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME,
   };
   iree_hal_vulkan_device_extensions_t extensions = 0;
   IREE_ASSERT_OK(iree_hal_vulkan_device_extensions_from_names(
@@ -166,6 +178,8 @@ TEST(ApiTest, RecognizesAllPublicDeviceExtensionNames) {
       extensions, IREE_HAL_VULKAN_DEVICE_EXTENSION_EXT_SHADER_ATOMIC_FLOAT));
   EXPECT_TRUE(iree_all_bits_set(
       extensions, IREE_HAL_VULKAN_DEVICE_EXTENSION_EXT_SHADER_ATOMIC_FLOAT2));
+  EXPECT_TRUE(iree_all_bits_set(
+      extensions, IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY));
   EXPECT_FALSE(iree_any_bit_set(
       extensions, ~IREE_HAL_VULKAN_DEVICE_EXTENSION_ALL_RECOGNIZED));
 }
@@ -269,6 +283,8 @@ TEST(ApiTest, OptionalDeviceExtensionsIncludeSupportedStrategies) {
                              VK_EXT_SHADER_ATOMIC_FLOAT_EXTENSION_NAME));
   EXPECT_TRUE(ContainsString(count, values.data(),
                              VK_EXT_SHADER_ATOMIC_FLOAT_2_EXTENSION_NAME));
+  EXPECT_TRUE(ContainsString(count, values.data(),
+                             VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME));
 }
 
 TEST(ApiTest, ExtensibilitySetReportsRequiredCapacity) {

@@ -157,6 +157,14 @@ typedef enum iree_hal_vulkan_general_feature_bits_e {
 // Requests and reports 16-bit access in explicitly laid out Workgroup storage.
 #define IREE_HAL_VULKAN_FEATURE_ENABLE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_16BIT_ACCESS \
   (UINT64_C(1) << 33)
+// Requests and reports performanceCounterQueryPools together with
+// hostQueryReset, which returns queries to use between submissions.
+#define IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS \
+  (UINT64_C(1) << 34)
+// Requests and reports performanceCounterMultipleQueryPools, which lets one
+// command buffer use several performance query pools.
+#define IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS \
+  (UINT64_C(1) << 35)
 
 typedef uint64_t iree_hal_vulkan_general_features_t;
 
@@ -170,33 +178,35 @@ typedef uint64_t iree_hal_vulkan_general_features_t;
    IREE_HAL_VULKAN_FEATURE_ENABLE_COMPUTE_FULL_SUBGROUPS)
 
 // Recognized feature bits accepted by public Vulkan HAL APIs.
-#define IREE_HAL_VULKAN_FEATURE_ALL_RECOGNIZED                                   \
-  (IREE_HAL_VULKAN_FEATURE_ENABLE_ROBUST_BUFFER_ACCESS |                         \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SPARSE_BINDING |                               \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SPARSE_RESIDENCY_ALIASED |                     \
-   IREE_HAL_VULKAN_FEATURE_REQUIRED_BASELINE |                                   \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SUBGROUP_SIZE_CONTROL |                        \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_COOPERATIVE_MATRIX |                           \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_STORAGE_BUFFER_16BIT_ACCESS |                  \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FLOAT16 |                               \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FLOAT64 |                               \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_INT8 |                                  \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_INT16 |                                 \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_INT64 |                                 \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_INTEGER_DOT_PRODUCT |                   \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_VULKAN_MEMORY_MODEL |                          \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_VULKAN_MEMORY_MODEL_DEVICE_SCOPE |             \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_BFLOAT16_TYPE |                         \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_BFLOAT16_DOT_PRODUCT |                  \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_BFLOAT16_COOPERATIVE_MATRIX |           \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_SUBGROUP_EXTENDED_TYPES |               \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FMA_FLOAT16 |                           \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FMA_FLOAT32 |                           \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FMA_FLOAT64 |                           \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FLOAT_CONTROLS2 |                       \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT |             \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8BIT_ACCESS | \
-   IREE_HAL_VULKAN_FEATURE_ENABLE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_16BIT_ACCESS)
+#define IREE_HAL_VULKAN_FEATURE_ALL_RECOGNIZED                                    \
+  (IREE_HAL_VULKAN_FEATURE_ENABLE_ROBUST_BUFFER_ACCESS |                          \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SPARSE_BINDING |                                \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SPARSE_RESIDENCY_ALIASED |                      \
+   IREE_HAL_VULKAN_FEATURE_REQUIRED_BASELINE |                                    \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SUBGROUP_SIZE_CONTROL |                         \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_COOPERATIVE_MATRIX |                            \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_STORAGE_BUFFER_16BIT_ACCESS |                   \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FLOAT16 |                                \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FLOAT64 |                                \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_INT8 |                                   \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_INT16 |                                  \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_INT64 |                                  \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_INTEGER_DOT_PRODUCT |                    \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_VULKAN_MEMORY_MODEL |                           \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_VULKAN_MEMORY_MODEL_DEVICE_SCOPE |              \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_BFLOAT16_TYPE |                          \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_BFLOAT16_DOT_PRODUCT |                   \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_BFLOAT16_COOPERATIVE_MATRIX |            \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_SUBGROUP_EXTENDED_TYPES |                \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FMA_FLOAT16 |                            \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FMA_FLOAT32 |                            \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FMA_FLOAT64 |                            \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_SHADER_FLOAT_CONTROLS2 |                        \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT |              \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_8BIT_ACCESS |  \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_16BIT_ACCESS | \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS |               \
+   IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS)
 
 // Shader atomic capabilities required or enabled on a logical device.
 typedef enum iree_hal_vulkan_shader_atomic_feature_bits_e {
@@ -302,6 +312,8 @@ typedef enum iree_hal_vulkan_device_extension_bits_t {
   // VK_KHR_workgroup_memory_explicit_layout.
   IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT = 1u
                                                                           << 14,
+  // VK_KHR_performance_query.
+  IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY = 1u << 15,
   // Recognized extension bits accepted by public Vulkan HAL APIs.
   IREE_HAL_VULKAN_DEVICE_EXTENSION_ALL_RECOGNIZED =
       IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PORTABILITY_SUBSET |
@@ -318,7 +330,8 @@ typedef enum iree_hal_vulkan_device_extension_bits_t {
       IREE_HAL_VULKAN_DEVICE_EXTENSION_EXT_SHADER_ATOMIC_FLOAT2 |
       IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_SHADER_FMA |
       IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_SHADER_FLOAT_CONTROLS2 |
-      IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT,
+      IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT |
+      IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY,
 } iree_hal_vulkan_device_extension_bits_t;
 
 typedef uint32_t iree_hal_vulkan_device_extensions_t;
@@ -485,7 +498,9 @@ iree_hal_vulkan_device_query_cooperative_matrix_properties(
 typedef enum iree_hal_vulkan_device_flag_bits_t {
   // No device flags.
   IREE_HAL_VULKAN_DEVICE_FLAG_NONE = 0u,
-  // Prefer a dedicated compute queue without graphics capabilities.
+  // Prefer a dedicated compute queue without graphics capabilities. Such a
+  // queue may be unable to capture counters: Mesa RADV, for one, only provides
+  // them on its graphics-capable family.
   IREE_HAL_VULKAN_DEVICE_FLAG_DEDICATED_COMPUTE_QUEUE = 1u << 0,
 } iree_hal_vulkan_device_flag_bits_t;
 

@@ -117,6 +117,19 @@ iree_hal_memory_type_t iree_hal_vulkan_memory_type_from_properties(
 // iree_hal_vulkan_physical_device_snapshot_t
 //===----------------------------------------------------------------------===//
 
+// VK_KHR_performance_query counters of one queue family. Array positions are
+// the native counter indices used to create query pools.
+typedef struct iree_hal_vulkan_performance_counter_list_t {
+  // Count of entries in |counters| and |descriptions|.
+  uint32_t count;
+
+  // Unit, scope, storage and identity of each counter.
+  VkPerformanceCounterKHR* counters;
+
+  // Name, category and description of each counter.
+  VkPerformanceCounterDescriptionKHR* descriptions;
+} iree_hal_vulkan_performance_counter_list_t;
+
 // Immutable snapshot of physical-device properties needed for policy checks.
 typedef struct iree_hal_vulkan_physical_device_snapshot_t {
   // Physical device handle owned by the instance.
@@ -178,6 +191,13 @@ typedef struct iree_hal_vulkan_physical_device_snapshot_t {
 
   // VK_EXT_shader_atomic_float2 feature bits, if the extension is available.
   VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT shader_atomic_float2_features;
+
+  // VK_KHR_performance_query feature bits, if the extension is available.
+  VkPhysicalDevicePerformanceQueryFeaturesKHR performance_query_features;
+
+  // Counters of each queue family, parallel to |queue_families|. NULL when
+  // performance queries are unavailable.
+  iree_hal_vulkan_performance_counter_list_t* performance_counters;
 
   // Stable identity properties.
   VkPhysicalDeviceIDProperties id_properties;
@@ -269,6 +289,17 @@ bool iree_hal_vulkan_physical_device_has_compute_queue(
 // Returns the static name of the first missing HAL requirement, or NULL.
 const char* iree_hal_vulkan_physical_device_missing_requirement(
     const iree_hal_vulkan_physical_device_snapshot_t* snapshot);
+
+// Returns true if |snapshot| supports performance query pools that the host can
+// reset.
+bool iree_hal_vulkan_physical_device_has_performance_queries(
+    const iree_hal_vulkan_physical_device_snapshot_t* snapshot);
+
+// Returns true if a query of |counter| may begin and end between any two
+// commands. Counters scoped to a whole command buffer need the query to enclose
+// everything recorded and those scoped to a render pass need a render pass.
+bool iree_hal_vulkan_performance_counter_has_command_scope(
+    const VkPerformanceCounterKHR* counter);
 
 // Returns true if |snapshot| reports all |extension_bits|.
 bool iree_hal_vulkan_physical_device_has_extension(

@@ -70,6 +70,16 @@ iree_hal_vulkan_features_validate(iree_hal_vulkan_features_t features) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "narrow Workgroup access requires explicit layout");
   }
+  if (iree_any_bit_set(
+          features.general,
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_MULTIPLE_QUERY_POOLS) &&
+      !iree_all_bits_set(
+          features.general,
+          IREE_HAL_VULKAN_FEATURE_ENABLE_PERFORMANCE_COUNTER_QUERY_POOLS)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "multiple performance query pools require "
+                            "performance query pools");
+  }
   return iree_ok_status();
 }
 
@@ -163,6 +173,11 @@ IREE_API_EXPORT iree_status_t iree_hal_vulkan_device_extensions_from_names(
           VK_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT_EXTENSION_NAME)) {
     extensions |=
         IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT;
+  }
+  if (iree_hal_vulkan_extension_name_list_contains(
+          extension_count, extension_names,
+          VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME)) {
+    extensions |= IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY;
   }
   *out_extensions = extensions;
   return iree_ok_status();
@@ -278,6 +293,9 @@ IREE_API_EXPORT iree_status_t iree_hal_vulkan_query_extensibility_set(
       IREE_HAL_VULKAN_ADD_EXTENSIBILITY_STRING(
           IREE_HAL_VULKAN_EXTENSIBILITY_DEVICE_EXTENSIONS_OPTIONAL,
           VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME);
+      IREE_HAL_VULKAN_ADD_EXTENSIBILITY_STRING(
+          IREE_HAL_VULKAN_EXTENSIBILITY_DEVICE_EXTENSIONS_OPTIONAL,
+          VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME);
       break;
     case IREE_HAL_VULKAN_EXTENSIBILITY_SET_COUNT:
       break;

@@ -44,7 +44,8 @@ IREE_FLAG(
     "device trim.");
 IREE_FLAG(
     bool, vulkan_dedicated_compute_queue, true,
-    "Requests a dedicated queue with VK_QUEUE_COMPUTE_BIT for dispatch work.");
+    "Requests a dedicated queue with VK_QUEUE_COMPUTE_BIT for dispatch work. "
+    "Mesa RADV can only capture counters when this is false.");
 
 static iree_status_t iree_hal_vulkan_driver_factory_enumerate(
     void* self, iree_host_size_t* out_driver_info_count,

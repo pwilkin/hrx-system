@@ -39,6 +39,18 @@ _BDA_SPIRV_TEST_FIXTURES = [
     for fixture in _BDA_SPIRV_TEST_FIXTURES
 ]
 
+iree_spirv_asm_module(
+    name = "command_buffer_dispatch_multi_workgroup_test",
+    testonly = True,
+    src = "command_buffer_dispatch_multi_workgroup_test.spvasm",
+    c_identifier = "iree_hal_vulkan_cts_dispatch_multi_workgroup_spv",
+    target_compatible_with = select({
+        "//runtime/config/hal:driver_vulkan": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    target_env = "vulkan1.3",
+)
+
 iree_c_embed_data(
     name = "bda_spirv_test_spv",
     testonly = True,

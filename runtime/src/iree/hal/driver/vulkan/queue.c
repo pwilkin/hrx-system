@@ -15,6 +15,7 @@
 #include "iree/base/threading/notification.h"
 #include "iree/base/threading/processor.h"
 #include "iree/hal/driver/vulkan/buffer.h"
+#include "iree/hal/driver/vulkan/capture.h"
 #include "iree/hal/driver/vulkan/command_buffer.h"
 #include "iree/hal/driver/vulkan/executable.h"
 #include "iree/hal/driver/vulkan/file_transfer.h"
@@ -466,6 +467,9 @@ struct iree_hal_vulkan_queue_pending_submission_t {
 
       // HAL execute flags captured from queue_execute.
       iree_hal_queue_execute_flags_t flags;
+
+      // Queries of the capture intervals recorded for this submission, or NULL.
+      iree_hal_vulkan_capture_batch_t* captures;
     } execute;
 
     // Direct dispatch payload.
@@ -1539,7 +1543,7 @@ static iree_status_t iree_hal_vulkan_queue_create_native_replay_under_lock(
         command_buffer, &queue->syms, &queue->debug_utils,
         replay->native_command_buffer, /*usage_flags=*/0, binding_table,
         publication_length != 0 ? &publication : NULL, bda_binding_cache,
-        timestamps, /*profile_marker=*/NULL);
+        timestamps, /*captures=*/NULL, /*profile_marker=*/NULL);
   }
   if (iree_status_is_ok(status)) {
     status = iree_hal_vulkan_queue_flush_bda_publication_lease(
@@ -2924,6 +2928,8 @@ static void iree_hal_vulkan_queue_release_operation_resources(
     case IREE_HAL_VULKAN_QUEUE_SUBMISSION_KIND_TRANSFER:
       break;
     case IREE_HAL_VULKAN_QUEUE_SUBMISSION_KIND_EXECUTE:
+      iree_hal_vulkan_capture_batch_destroy(submission->execute.captures);
+      submission->execute.captures = NULL;
       iree_hal_command_buffer_release(submission->execute.command_buffer);
       submission->execute.command_buffer = NULL;
       if (submission->execute.binding_table_bindings &&
@@ -3373,6 +3379,12 @@ static void iree_hal_vulkan_queue_complete_submission(
     iree_hal_vulkan_queue_pending_submission_t* submission,
     const iree_status_t completion_status) {
   iree_status_t terminal_status = iree_status_clone(completion_status);
+  if (iree_status_is_ok(terminal_status) &&
+      submission->kind == IREE_HAL_VULKAN_QUEUE_SUBMISSION_KIND_EXECUTE &&
+      submission->execute.captures) {
+    terminal_status =
+        iree_hal_vulkan_capture_batch_deliver(submission->execute.captures);
+  }
   if (iree_status_is_ok(terminal_status)) {
     terminal_status =
         iree_hal_vulkan_queue_profile_read_native_timestamps(queue, submission);
@@ -3556,16 +3568,36 @@ static iree_status_t iree_hal_vulkan_queue_resolve_waits(
   return iree_ok_status();
 }
 
+// Returns true if native completion alone satisfies the submission's signals,
+// so that consumers may wait for its epoch on the device.
+static bool iree_hal_vulkan_queue_submission_completes_natively(
+    const iree_hal_vulkan_queue_pending_submission_t* submission) {
+  switch (submission->kind) {
+    case IREE_HAL_VULKAN_QUEUE_SUBMISSION_KIND_HOST_CALL:
+      // A host callback can submit and await more work on this queue.
+      // Publishing its eligibility epoch as readiness would let a consumer
+      // block that work.
+      return false;
+    case IREE_HAL_VULKAN_QUEUE_SUBMISSION_KIND_EXECUTE:
+      // The host writes capture results after native completion.
+      if (iree_hal_vulkan_command_buffer_capture_count(
+              submission->execute.command_buffer) != 0) {
+        return false;
+      }
+      break;
+    default:
+      break;
+  }
+  return !submission->completion_action.fn;
+}
+
 static void iree_hal_vulkan_queue_publish_signals(
     iree_hal_vulkan_queue_t* queue,
     iree_hal_vulkan_queue_pending_submission_t* submission) {
   const iree_async_frontier_t* frontier =
       iree_async_fixed_frontier_as_const_frontier(&submission->frontier);
-  // A host callback can submit and await more work on this queue. Publishing
-  // its eligibility epoch as readiness would let a consumer block that work.
   const VkSemaphore native_semaphore =
-      submission->kind != IREE_HAL_VULKAN_QUEUE_SUBMISSION_KIND_HOST_CALL &&
-              !submission->completion_action.fn
+      iree_hal_vulkan_queue_submission_completes_natively(submission)
           ? queue->epoch_semaphore
           : VK_NULL_HANDLE;
   for (iree_host_size_t i = 0; i < submission->signal_semaphore_list.count;
@@ -3960,8 +3992,7 @@ static void iree_hal_vulkan_queue_start_submission_waits(
   // ARMING pins the capture through this out-of-lock availability handoff,
   // including native submissions with no dependency callbacks.
   if (submission->epoch &&
-      submission->kind != IREE_HAL_VULKAN_QUEUE_SUBMISSION_KIND_HOST_CALL &&
-      !submission->completion_action.fn) {
+      iree_hal_vulkan_queue_submission_completes_natively(submission)) {
     for (iree_host_size_t i = 0; i < submission->signal_semaphore_list.count;
          ++i) {
       iree_hal_vulkan_semaphore_notify_submission(
@@ -7195,6 +7226,12 @@ static iree_status_t iree_hal_vulkan_queue_record_execute_native(
         queue, &submission->native_command_buffer_lease, query_count,
         resolve_count, &timestamps);
   }
+  const uint32_t capture_count = iree_hal_vulkan_command_buffer_capture_count(
+      submission->execute.command_buffer);
+  if (iree_status_is_ok(status) && capture_count != 0) {
+    status = iree_hal_vulkan_capture_batch_create(
+        capture_count, queue->host_allocator, &submission->execute.captures);
+  }
   if (iree_status_is_ok(status)) {
     iree_hal_vulkan_command_buffer_bda_binding_cache_t bda_binding_cache =
         iree_hal_vulkan_queue_execute_bda_binding_cache(submission);
@@ -7216,6 +7253,7 @@ static iree_status_t iree_hal_vulkan_queue_record_execute_native(
         submission->native_command_buffer,
         VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, binding_table,
         bda_publication_ptr, &bda_binding_cache, timestamps,
+        submission->execute.captures,
         profile_marker.query_pool ? &profile_marker : NULL);
   }
   if (iree_status_is_ok(status) && bda_publication_length != 0) {

@@ -57,6 +57,7 @@ iree_runtime_cc_library(
         "api.h",
         "atomic.h",
         "buffer.h",
+        "capture.h",
         "command_buffer.h",
         "debug_utils.h",
         "device_options.h",
@@ -72,6 +73,7 @@ iree_runtime_cc_library(
     deps = [
         ":api",
         "//runtime/src/iree/base",
+        "//runtime/src/iree/base/threading",
         "//runtime/src/iree/hal",
         "//runtime/src/iree/hal/driver/vulkan/util:libvulkan",
         "//runtime/src/iree/hal/memory:tracing",
@@ -180,6 +182,18 @@ iree_runtime_cc_test(
     deps = [
         ":headers",
         ":vulkan",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+iree_runtime_cc_test(
+    name = "capture_test",
+    srcs = ["capture_test.cc"],
+    deps = [
+        ":headers",
+        ":vulkan",
+        "//runtime/src/iree/hal/testing:mock_device",
         "//runtime/src/iree/testing:gtest",
         "//runtime/src/iree/testing:gtest_main",
     ],
@@ -425,6 +439,8 @@ iree_runtime_cc_library(
         "buffer.h",
         "builtins.c",
         "builtins.h",
+        "capture.c",
+        "capture.h",
         "command_buffer.c",
         "command_buffer.h",
         "debug_utils.c",

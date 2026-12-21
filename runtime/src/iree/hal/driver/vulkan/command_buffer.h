@@ -10,6 +10,7 @@
 #include "iree/base/api.h"
 #include "iree/hal/api.h"
 #include "iree/hal/driver/vulkan/builtins.h"
+#include "iree/hal/driver/vulkan/capture.h"
 #include "iree/hal/driver/vulkan/debug_utils.h"
 #include "iree/hal/driver/vulkan/profile.h"
 #include "iree/hal/driver/vulkan/timestamp.h"
@@ -100,6 +101,10 @@ iree_status_t iree_hal_vulkan_command_buffer_resolve_bda_binding_table_slot(
 void iree_hal_vulkan_command_buffer_timestamp_requirements(
     iree_hal_command_buffer_t* command_buffer, uint32_t* out_query_count,
     uint32_t* out_resolve_count);
+
+// Returns the number of recorded capture intervals.
+uint32_t iree_hal_vulkan_command_buffer_capture_count(
+    iree_hal_command_buffer_t* command_buffer);
 
 // Returns host-published BDA bytes required to replay |command_buffer| once
 // into a native VkCommandBuffer.
@@ -208,6 +213,10 @@ typedef struct iree_hal_vulkan_command_buffer_profile_marker_t {
 // profiling. It may be NULL only when no timestamp commands were recorded and
 // must remain alive and exclusively leased through native completion.
 //
+// |captures| receives the recorded capture intervals and requires capacity for
+// iree_hal_vulkan_command_buffer_capture_count of them. It may be NULL only
+// when there are none.
+//
 // |bda_binding_cache| may be NULL. When present, it caches binding-table slot
 // device addresses for the duration of this recording/publication pass.
 iree_status_t iree_hal_vulkan_command_buffer_record_native(
@@ -220,6 +229,7 @@ iree_status_t iree_hal_vulkan_command_buffer_record_native(
     const iree_hal_vulkan_command_buffer_bda_publication_t* bda_publication,
     iree_hal_vulkan_command_buffer_bda_binding_cache_t* bda_binding_cache,
     const iree_hal_vulkan_timestamp_state_t* timestamps,
+    iree_hal_vulkan_capture_batch_t* captures,
     const iree_hal_vulkan_command_buffer_profile_marker_t* profile_marker);
 
 #ifdef __cplusplus

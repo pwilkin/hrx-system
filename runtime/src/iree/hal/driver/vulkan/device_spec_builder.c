@@ -420,6 +420,9 @@ static iree_status_t iree_hal_vulkan_device_spec_populate_queues(
         flags |= IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_INDIRECT_COMMAND_TIMESTAMPS;
       }
     }
+    if (queue_family->supports_captures) {
+      flags |= IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_CAPTURES;
+    }
     queue_families[i] = (iree_hal_queue_family_spec_t){
         .name = iree_make_string_view(queue_family_names[i],
                                       (iree_host_size_t)name_length),

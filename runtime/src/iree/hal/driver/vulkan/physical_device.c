@@ -239,6 +239,12 @@ iree_hal_vulkan_available_device_extensions_from_list(
     available_extensions |=
         IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_WORKGROUP_MEMORY_EXPLICIT_LAYOUT;
   }
+  if (iree_hal_vulkan_extension_list_contains(
+          extension_count, extensions,
+          VK_KHR_PERFORMANCE_QUERY_EXTENSION_NAME)) {
+    available_extensions |=
+        IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY;
+  }
   return available_extensions;
 }
 
@@ -359,6 +365,106 @@ static iree_status_t iree_hal_vulkan_query_cooperative_matrix(
     snapshot->cooperative_matrix_property_rows = properties;
   } else {
     iree_allocator_free(host_allocator, properties);
+  }
+  return status;
+}
+
+static void iree_hal_vulkan_release_performance_counters(
+    iree_allocator_t host_allocator,
+    iree_hal_vulkan_physical_device_snapshot_t* snapshot) {
+  if (!snapshot->performance_counters) {
+    return;
+  }
+  for (uint32_t i = 0; i < snapshot->queue_family_count; ++i) {
+    iree_allocator_free(host_allocator,
+                        snapshot->performance_counters[i].counters);
+    iree_allocator_free(host_allocator,
+                        snapshot->performance_counters[i].descriptions);
+  }
+  iree_allocator_free(host_allocator, snapshot->performance_counters);
+  snapshot->performance_counters = NULL;
+}
+
+static iree_status_t iree_hal_vulkan_query_queue_family_performance_counters(
+    const iree_hal_vulkan_instance_t* instance, VkPhysicalDevice handle,
+    uint32_t queue_family_index, iree_allocator_t host_allocator,
+    iree_hal_vulkan_performance_counter_list_t* out_list) {
+  uint32_t counter_count = 0;
+  IREE_LEAK_CHECK_DISABLE_PUSH();
+  const VkResult count_result =
+      iree_vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR_raw(
+          &instance->syms, handle, queue_family_index, &counter_count,
+          /*pCounters=*/NULL, /*pCounterDescriptions=*/NULL);
+  IREE_LEAK_CHECK_DISABLE_POP();
+  if (count_result == VK_ERROR_INITIALIZATION_FAILED) {
+    // The counters cannot be used right now. Everything else on the device can.
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(iree_status_from_vk_result(
+      __FILE__, __LINE__, count_result,
+      "vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR"));
+  if (!counter_count) {
+    return iree_ok_status();
+  }
+
+  // The snapshot releases both arrays if anything below fails.
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+      host_allocator, counter_count, sizeof(*out_list->counters),
+      (void**)&out_list->counters));
+  IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+      host_allocator, counter_count, sizeof(*out_list->descriptions),
+      (void**)&out_list->descriptions));
+  for (uint32_t i = 0; i < counter_count; ++i) {
+    out_list->counters[i] = (VkPerformanceCounterKHR){
+        .sType = VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_KHR,
+    };
+    out_list->descriptions[i] = (VkPerformanceCounterDescriptionKHR){
+        .sType = VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_DESCRIPTION_KHR,
+    };
+  }
+  IREE_LEAK_CHECK_DISABLE_PUSH();
+  iree_status_t status =
+      iree_vkEnumeratePhysicalDeviceQueueFamilyPerformanceQueryCountersKHR(
+          IREE_VULKAN_INSTANCE(&instance->syms), handle, queue_family_index,
+          &counter_count, out_list->counters, out_list->descriptions);
+  IREE_LEAK_CHECK_DISABLE_POP();
+  IREE_RETURN_IF_ERROR(status);
+  out_list->count = counter_count;
+  return iree_ok_status();
+}
+
+static iree_status_t iree_hal_vulkan_query_performance_counters(
+    const iree_hal_vulkan_instance_t* instance, VkPhysicalDevice handle,
+    iree_allocator_t host_allocator,
+    iree_hal_vulkan_physical_device_snapshot_t* snapshot) {
+  snapshot->performance_query_features =
+      (VkPhysicalDevicePerformanceQueryFeaturesKHR){
+          .sType =
+              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PERFORMANCE_QUERY_FEATURES_KHR,
+      };
+  VkPhysicalDeviceFeatures2 features2 = {
+      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
+      .pNext = &snapshot->performance_query_features,
+  };
+  IREE_LEAK_CHECK_DISABLE_PUSH();
+  iree_vkGetPhysicalDeviceFeatures2(IREE_VULKAN_INSTANCE(&instance->syms),
+                                    handle, &features2);
+  IREE_LEAK_CHECK_DISABLE_POP();
+  if (!iree_hal_vulkan_physical_device_has_performance_queries(snapshot) ||
+      !snapshot->queue_family_count) {
+    return iree_ok_status();
+  }
+
+  IREE_RETURN_IF_ERROR(
+      iree_allocator_malloc_array(host_allocator, snapshot->queue_family_count,
+                                  sizeof(*snapshot->performance_counters),
+                                  (void**)&snapshot->performance_counters));
+  iree_status_t status = iree_ok_status();
+  for (uint32_t i = 0;
+       i < snapshot->queue_family_count && iree_status_is_ok(status); ++i) {
+    status = iree_hal_vulkan_query_queue_family_performance_counters(
+        instance, handle, i, host_allocator,
+        &snapshot->performance_counters[i]);
   }
   return status;
 }
@@ -983,8 +1089,16 @@ iree_status_t iree_hal_vulkan_physical_device_snapshot_initialize(
     iree_hal_vulkan_query_shader_atomic_float_features(instance, handle,
                                                        out_snapshot);
   }
+  if (iree_status_is_ok(status) &&
+      iree_hal_vulkan_physical_device_has_extension(
+          out_snapshot,
+          IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY)) {
+    status = iree_hal_vulkan_query_performance_counters(
+        instance, handle, host_allocator, out_snapshot);
+  }
 
   if (!iree_status_is_ok(status)) {
+    iree_hal_vulkan_release_performance_counters(host_allocator, out_snapshot);
     iree_allocator_free(host_allocator,
                         out_snapshot->cooperative_matrix_property_rows);
     iree_allocator_free(host_allocator, out_snapshot->extensions);
@@ -1000,6 +1114,7 @@ void iree_hal_vulkan_physical_device_snapshot_deinitialize(
     iree_allocator_t host_allocator,
     iree_hal_vulkan_physical_device_snapshot_t* snapshot) {
   IREE_ASSERT_ARGUMENT(snapshot);
+  iree_hal_vulkan_release_performance_counters(host_allocator, snapshot);
   iree_allocator_free(host_allocator,
                       snapshot->cooperative_matrix_property_rows);
   iree_allocator_free(host_allocator, snapshot->extensions);
@@ -1040,6 +1155,20 @@ const char* iree_hal_vulkan_physical_device_missing_requirement(
     return "compute queue family";
   }
   return NULL;
+}
+
+bool iree_hal_vulkan_physical_device_has_performance_queries(
+    const iree_hal_vulkan_physical_device_snapshot_t* snapshot) {
+  return iree_hal_vulkan_physical_device_has_extension(
+             snapshot,
+             IREE_HAL_VULKAN_DEVICE_EXTENSION_KHR_PERFORMANCE_QUERY) &&
+         snapshot->performance_query_features.performanceCounterQueryPools &&
+         snapshot->features12.hostQueryReset;
+}
+
+bool iree_hal_vulkan_performance_counter_has_command_scope(
+    const VkPerformanceCounterKHR* counter) {
+  return counter->scope == VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_KHR;
 }
 
 bool iree_hal_vulkan_physical_device_has_extension(

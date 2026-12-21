@@ -17,6 +17,7 @@
 #include "iree/base/internal/arena.h"
 #include "iree/hal/driver/vulkan/barrier.h"
 #include "iree/hal/driver/vulkan/buffer.h"
+#include "iree/hal/driver/vulkan/capture.h"
 #include "iree/hal/testing/mock_device.h"
 #include "iree/testing/gtest.h"
 #include "iree/testing/status_matchers.h"
@@ -477,9 +478,10 @@ class VulkanCommandBufferTest : public ::testing::Test {
   // Device-owned pipeline table borrowed by command buffers.
   iree_hal_vulkan_builtins_t builtins_ = {};
 
- private:
   // Canonical family identity borrowed by command buffers in this fixture.
   const iree_hal_queue_family_t* queue_family_ = nullptr;
+
+ private:
   // Device owning the canonical family used by this fixture.
   iree_hal_device_t* device_ = nullptr;
 
@@ -632,7 +634,8 @@ TEST_F(VulkanCommandBufferTest, ReplaysDebugGroupsAsDebugUtilsLabels) {
       command_buffer.get(), &syms, &debug_utils, native_command_buffer,
       /*usage_flags=*/0, binding_table,
       /*bda_publication=*/nullptr, /*bda_binding_cache=*/nullptr,
-      /*timestamps=*/nullptr, /*profile_marker=*/nullptr));
+      /*timestamps=*/nullptr, /*captures=*/nullptr,
+      /*profile_marker=*/nullptr));
 
   EXPECT_EQ(1, capture.begin_command_buffer_count);
   EXPECT_EQ(1, capture.end_command_buffer_count);
@@ -687,7 +690,8 @@ TEST_F(VulkanCommandBufferTest, SystemScopeUsesHostMemoryDomain) {
       command_buffer.get(), &syms, &debug_utils, native_command_buffer,
       /*usage_flags=*/0, binding_table,
       /*bda_publication=*/nullptr, /*bda_binding_cache=*/nullptr,
-      /*timestamps=*/nullptr, /*profile_marker=*/nullptr));
+      /*timestamps=*/nullptr, /*captures=*/nullptr,
+      /*profile_marker=*/nullptr));
 
   EXPECT_EQ(capture.pipeline_barrier_count, 1);
   EXPECT_NE(capture.memory_barriers[0].srcStageMask &
@@ -737,7 +741,8 @@ TEST_F(VulkanCommandBufferTest,
       command_buffer.get(), &syms, &debug_utils, native_command_buffer,
       /*usage_flags=*/0, binding_table,
       /*bda_publication=*/nullptr, /*bda_binding_cache=*/nullptr,
-      /*timestamps=*/nullptr, /*profile_marker=*/nullptr));
+      /*timestamps=*/nullptr, /*captures=*/nullptr,
+      /*profile_marker=*/nullptr));
 
   EXPECT_EQ(capture.pipeline_barrier_count, 1);
   EXPECT_NE(capture.memory_barriers[0].srcStageMask &
@@ -877,7 +882,7 @@ TEST_F(VulkanCommandBufferTest, TimestampDeliveryFollowsDataDependencies) {
           commands.get(), &syms, &debug_utils,
           reinterpret_cast<VkCommandBuffer>(uintptr_t{2}), 0, {2, bindings},
           direct_capture ? nullptr : &publication, nullptr, &timestamps,
-          nullptr));
+          nullptr, nullptr));
       g_native_replay_capture = nullptr;
       const uint32_t first = references == References::kDirectConsumer
                                  ? 1 - alias_offset / 8
@@ -1001,7 +1006,7 @@ TEST_F(VulkanCommandBufferTest,
     IREE_ASSERT_OK(iree_hal_vulkan_command_buffer_record_native(
         commands.get(), &syms, &debug_utils,
         reinterpret_cast<VkCommandBuffer>(uintptr_t{2}), 0, {}, nullptr,
-        nullptr, &timestamps, nullptr));
+        nullptr, &timestamps, nullptr, nullptr));
     g_native_replay_capture = nullptr;
     EXPECT_EQ(capture.events,
               (std::vector<std::pair<char, uint32_t>>{
@@ -1142,7 +1147,7 @@ TEST_F(VulkanCommandBufferTest, AtomicDependenciesIncludeTimestampCaptures) {
           IREE_ASSERT_OK(iree_hal_vulkan_command_buffer_record_native(
               commands.get(), &syms, &debug_utils,
               reinterpret_cast<VkCommandBuffer>(uintptr_t{2}), 0, {1, &binding},
-              indirect ? &publication : nullptr, nullptr, &timestamps,
+              indirect ? &publication : nullptr, nullptr, &timestamps, nullptr,
               nullptr));
           g_native_replay_capture = nullptr;
 
@@ -1277,7 +1282,7 @@ TEST_F(VulkanCommandBufferTest,
       command_buffer.get(), &syms, &debug_utils, native_command_buffer,
       /*usage_flags=*/0, binding_table, /*bda_publication=*/nullptr,
       /*bda_binding_cache=*/nullptr, /*timestamps=*/nullptr,
-      /*profile_marker=*/nullptr));
+      /*captures=*/nullptr, /*profile_marker=*/nullptr));
 
   ASSERT_EQ(capture.pipeline_barrier_count, 1);
   ASSERT_EQ(capture.memory_barrier_count, 0u);
@@ -1443,7 +1448,7 @@ TEST_F(VulkanCommandBufferTest,
     IREE_ASSERT_OK(iree_hal_vulkan_command_buffer_record_native(
         command_buffer.get(), &syms, &debug_utils, native_command_buffer,
         /*usage_flags=*/0, binding_table, &publication, &binding_cache,
-        /*timestamps=*/nullptr,
+        /*timestamps=*/nullptr, /*captures=*/nullptr,
         /*profile_marker=*/nullptr));
 
     EXPECT_EQ(published_target_address, 0x1004u);
@@ -1497,6 +1502,226 @@ TEST_F(VulkanCommandBufferTest,
     EXPECT_EQ(published_target_address, 0x3004u);
     g_native_replay_capture = nullptr;
   }
+}
+
+// Creates capture sets of one counter on top of a fake native device.
+class VulkanCommandBufferCaptureTest : public VulkanCommandBufferTest {
+ protected:
+  void SetUp() override {
+    VulkanCommandBufferTest::SetUp();
+    counter_.scope = VK_PERFORMANCE_COUNTER_SCOPE_COMMAND_KHR;
+    counter_.storage = VK_PERFORMANCE_COUNTER_STORAGE_UINT64_KHR;
+    physical_device_.performance_counters = &counters_;
+    instance_syms_.vkGetPhysicalDeviceQueueFamilyPerformanceQueryPassesKHR =
+        [](VkPhysicalDevice, const VkQueryPoolPerformanceCreateInfoKHR*,
+           uint32_t* out_pass_count) { *out_pass_count = 1; };
+    syms_ = MakeNativeReplaySyms();
+    syms_.vkAcquireProfilingLockKHR = [](VkDevice device,
+                                         const VkAcquireProfilingLockInfoKHR*) {
+      ++*reinterpret_cast<int*>(device);
+      return VK_SUCCESS;
+    };
+    syms_.vkReleaseProfilingLockKHR = [](VkDevice device) {
+      --*reinterpret_cast<int*>(device);
+    };
+    syms_.vkCreateQueryPool = [](VkDevice, const VkQueryPoolCreateInfo*,
+                                 const VkAllocationCallbacks*,
+                                 VkQueryPool* out_pool) {
+      *out_pool = reinterpret_cast<VkQueryPool>(uintptr_t{0x5555});
+      return VK_SUCCESS;
+    };
+    syms_.vkDestroyQueryPool = [](VkDevice, VkQueryPool,
+                                  const VkAllocationCallbacks*) {};
+    syms_.vkResetQueryPool = [](VkDevice, VkQueryPool, uint32_t, uint32_t) {};
+    syms_.vkCmdBeginQuery = [](VkCommandBuffer, VkQueryPool, uint32_t query,
+                               VkQueryControlFlags) {
+      g_native_replay_capture->events.emplace_back('Q', query);
+    };
+    syms_.vkCmdEndQuery = [](VkCommandBuffer, VkQueryPool, uint32_t query) {
+      g_native_replay_capture->events.emplace_back('E', query);
+    };
+    iree_hal_vulkan_profiling_lock_initialize(&lock_);
+  }
+
+  void TearDown() override {
+    EXPECT_EQ(lock_count_, 0);
+    iree_hal_vulkan_profiling_lock_deinitialize(&lock_);
+    VulkanCommandBufferTest::TearDown();
+  }
+
+  iree_hal_capture_set_t* CreateSet(bool allows_multiple_pools = true) {
+    const iree_hal_vulkan_capture_device_t device = {
+        &instance_syms_,
+        &syms_,
+        &physical_device_,
+        reinterpret_cast<VkDevice>(&lock_count_),
+        &lock_,
+        allows_multiple_pools,
+    };
+    iree_hal_capture_counter_info_t info;
+    iree_host_size_t count = 0;
+    IREE_EXPECT_OK(iree_hal_vulkan_capture_query_counters(&physical_device_, 0,
+                                                          1, &info, &count));
+    const iree_hal_capture_set_params_t params = {
+        IREE_HAL_CAPTURE_SET_FLAG_NONE, 1, &info.id};
+    iree_hal_capture_set_t* capture_set = nullptr;
+    IREE_EXPECT_OK(iree_hal_vulkan_capture_set_create(
+        &device, queue_family_, 0, &params, iree_allocator_system(),
+        &capture_set));
+    return capture_set;
+  }
+
+  // Records an optional interval around nothing that targets slot 0.
+  static iree_status_t RecordInterval(iree_hal_command_buffer_t* commands,
+                                      iree_hal_capture_set_t* capture_set) {
+    IREE_RETURN_IF_ERROR(iree_hal_command_buffer_begin_capture(
+        commands, capture_set,
+        iree_hal_make_indirect_buffer_ref(
+            0, 0, iree_hal_capture_set_info(capture_set)->result_length),
+        IREE_HAL_CAPTURE_FLAG_OPTIONAL_TARGET));
+    return iree_hal_command_buffer_end_capture(commands);
+  }
+
+  // Records |commands| natively with slot 0 bound to |target|.
+  iree_status_t RecordNative(iree_hal_command_buffer_t* commands,
+                             iree_hal_buffer_t* target,
+                             NativeReplayCapture* out_native) {
+    const iree_hal_buffer_binding_t binding = {
+        target, 0, target ? IREE_HAL_WHOLE_BUFFER : 0};
+    const iree_hal_vulkan_debug_utils_t debug_utils = {};
+    iree_hal_vulkan_capture_batch_t* batch = nullptr;
+    IREE_RETURN_IF_ERROR(iree_hal_vulkan_capture_batch_create(
+        iree_hal_vulkan_command_buffer_capture_count(commands),
+        iree_allocator_system(), &batch));
+    g_native_replay_capture = out_native;
+    iree_status_t status = iree_hal_vulkan_command_buffer_record_native(
+        commands, &syms_, &debug_utils,
+        reinterpret_cast<VkCommandBuffer>(uintptr_t{2}), 0, {1, &binding},
+        nullptr, nullptr, nullptr, batch, nullptr);
+    g_native_replay_capture = nullptr;
+    iree_hal_vulkan_capture_batch_destroy(batch);
+    return status;
+  }
+
+  // Holders of the fake native lock. Its address is the fake VkDevice.
+  int lock_count_ = 0;
+  VkPerformanceCounterKHR counter_ = {
+      VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_KHR};
+  VkPerformanceCounterDescriptionKHR description_ = {
+      VK_STRUCTURE_TYPE_PERFORMANCE_COUNTER_DESCRIPTION_KHR};
+  iree_hal_vulkan_performance_counter_list_t counters_ = {1, &counter_,
+                                                          &description_};
+  iree_hal_vulkan_physical_device_snapshot_t physical_device_ = {};
+  iree_hal_vulkan_instance_syms_t instance_syms_ = {};
+  iree_hal_vulkan_device_syms_t syms_ = {};
+  iree_hal_vulkan_profiling_lock_t lock_;
+};
+
+TEST_F(VulkanCommandBufferCaptureTest, RetainsSetsWithoutCachingThem) {
+  // A cached replay would hold the profiling lock after its last execution.
+  for (iree_hal_command_buffer_mode_t mode :
+       {IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT,
+        IREE_HAL_COMMAND_BUFFER_MODE_UNRETAINED}) {
+    SCOPED_TRACE(mode);
+    auto commands = CreateCommandBuffer(1, mode);
+    IREE_ASSERT_OK(iree_hal_command_buffer_begin(commands.get()));
+    EXPECT_TRUE(iree_hal_vulkan_command_buffer_native_replay_compatible(
+        commands.get()));
+    iree_hal_capture_set_t* capture_set = CreateSet();
+    IREE_EXPECT_OK(RecordInterval(commands.get(), capture_set));
+    iree_hal_capture_set_release(capture_set);
+    IREE_ASSERT_OK(iree_hal_command_buffer_end(commands.get()));
+    EXPECT_EQ(iree_hal_vulkan_command_buffer_capture_count(commands.get()), 1u);
+    EXPECT_FALSE(iree_hal_vulkan_command_buffer_native_replay_compatible(
+        commands.get()));
+    EXPECT_EQ(lock_count_, 1);
+    commands.reset();
+    EXPECT_EQ(lock_count_, 0);
+  }
+}
+
+TEST_F(VulkanCommandBufferCaptureTest, SeveralSetsNeedSeveralPools) {
+  for (bool allows_multiple_pools : {false, true}) {
+    SCOPED_TRACE(allows_multiple_pools);
+    iree_hal_capture_set_t* first = CreateSet(allows_multiple_pools);
+    iree_hal_capture_set_t* second = CreateSet(allows_multiple_pools);
+    auto commands =
+        CreateCommandBuffer(1, IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT);
+    IREE_ASSERT_OK(iree_hal_command_buffer_begin(commands.get()));
+    IREE_EXPECT_OK(RecordInterval(commands.get(), first));
+    if (allows_multiple_pools) {
+      IREE_EXPECT_OK(RecordInterval(commands.get(), second));
+    } else {
+      IREE_EXPECT_STATUS_IS(IREE_STATUS_UNIMPLEMENTED,
+                            RecordInterval(commands.get(), second));
+    }
+    IREE_EXPECT_OK(RecordInterval(commands.get(), first));
+    IREE_ASSERT_OK(iree_hal_command_buffer_end(commands.get()));
+    EXPECT_EQ(iree_hal_vulkan_command_buffer_capture_count(commands.get()),
+              allows_multiple_pools ? 3u : 2u);
+    commands.reset();
+    iree_hal_capture_set_release(second);
+    iree_hal_capture_set_release(first);
+  }
+}
+
+TEST_F(VulkanCommandBufferCaptureTest, TargetsMustBeAbsentOrHostWritable) {
+  iree_hal_capture_set_t* capture_set = CreateSet();
+  auto commands = CreateCommandBuffer(1, IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT);
+  IREE_ASSERT_OK(iree_hal_command_buffer_begin(commands.get()));
+  IREE_ASSERT_OK(RecordInterval(commands.get(), capture_set));
+  IREE_ASSERT_OK(iree_hal_command_buffer_end(commands.get()));
+
+  // The commands keep the order that the interval gives them.
+  using Events = std::vector<std::pair<char, uint32_t>>;
+  NativeReplayCapture unbound;
+  IREE_EXPECT_OK(RecordNative(commands.get(), nullptr, &unbound));
+  EXPECT_EQ(unbound.events, (Events{{'B', 0}, {'B', 0}}));
+
+  std::array<uint64_t, 16> storage = {};
+  const auto wrap = [&](iree_hal_memory_type_t type,
+                        iree_hal_buffer_usage_t usage) {
+    iree_hal_buffer_t* buffer = nullptr;
+    IREE_EXPECT_OK(iree_hal_heap_buffer_wrap(
+        iree_hal_buffer_placement_undefined(), type, IREE_HAL_MEMORY_ACCESS_ALL,
+        usage, sizeof(storage),
+        iree_make_byte_span(storage.data(), sizeof(storage)),
+        iree_hal_buffer_release_callback_null(), iree_allocator_system(),
+        &buffer));
+    return buffer;
+  };
+  const iree_hal_memory_type_t host_type =
+      IREE_HAL_MEMORY_TYPE_HOST_LOCAL | IREE_HAL_MEMORY_TYPE_DEVICE_VISIBLE;
+  const struct {
+    iree_hal_memory_type_t type;
+    iree_hal_buffer_usage_t usage;
+    bool valid;
+  } targets[] = {
+      {host_type,
+       IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_MAPPING_SCOPED,
+       true},
+      {host_type, IREE_HAL_BUFFER_USAGE_TRANSFER, false},
+      {IREE_HAL_MEMORY_TYPE_DEVICE_LOCAL,
+       IREE_HAL_BUFFER_USAGE_TRANSFER | IREE_HAL_BUFFER_USAGE_MAPPING_SCOPED,
+       false},
+  };
+  for (const auto& entry : targets) {
+    SCOPED_TRACE(&entry - targets);
+    iree_hal_buffer_t* target = wrap(entry.type, entry.usage);
+    NativeReplayCapture bound;
+    if (entry.valid) {
+      IREE_EXPECT_OK(RecordNative(commands.get(), target, &bound));
+      EXPECT_EQ(bound.events,
+                (Events{{'B', 0}, {'Q', 0}, {'B', 0}, {'E', 0}, {'B', 0}}));
+    } else {
+      IREE_EXPECT_STATUS_IS(IREE_STATUS_PERMISSION_DENIED,
+                            RecordNative(commands.get(), target, &bound));
+      EXPECT_TRUE(bound.events.empty());
+    }
+    iree_hal_buffer_release(target);
+  }
+  commands.reset();
+  iree_hal_capture_set_release(capture_set);
 }
 
 TEST_F(VulkanCommandBufferTest,
