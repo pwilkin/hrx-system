@@ -628,6 +628,24 @@ class CtsTestBase : public BaseType {
                                          iree_infinite_timeout(), out_buffer);
   }
 
+  // Zeroes all of |buffer| on the transfer queue and waits for completion.
+  iree_status_t ZeroDeviceBuffer(iree_hal_buffer_t* buffer) {
+    if (!transfer_queue_) {
+      return iree_make_status(
+          IREE_STATUS_UNIMPLEMENTED,
+          "device has no provisioned transfer-capable queue");
+    }
+    uint8_t pattern = 0;
+    SemaphoreList empty_wait;
+    SemaphoreList fill_signal(device_, {0}, {1});
+    IREE_RETURN_IF_ERROR(iree_hal_queue_fill_linear(
+        transfer_queue_, empty_wait, fill_signal, buffer,
+        /*target_offset=*/0, iree_hal_buffer_byte_length(buffer), &pattern,
+        sizeof(pattern), /*barriers=*/NULL, IREE_HAL_FILL_FLAG_NONE));
+    return iree_hal_semaphore_list_wait(fill_signal, iree_infinite_timeout(),
+                                        IREE_ASYNC_WAIT_FLAG_NONE);
+  }
+
   iree_status_t CreateZeroedDeviceBuffer(iree_device_size_t buffer_size,
                                          iree_hal_buffer_t** out_buffer) {
     *out_buffer = nullptr;
@@ -640,17 +658,7 @@ class CtsTestBase : public BaseType {
     iree_status_t status =
         CreateUninitializedDeviceBuffer(buffer_size, &buffer);
     if (iree_status_is_ok(status)) {
-      uint8_t pattern = 0;
-      SemaphoreList empty_wait;
-      SemaphoreList fill_signal(device_, {0}, {1});
-      status = iree_hal_queue_fill_linear(
-          transfer_queue_, empty_wait, fill_signal, buffer,
-          /*target_offset=*/0, buffer_size, &pattern, sizeof(pattern),
-          /*barriers=*/NULL, IREE_HAL_FILL_FLAG_NONE);
-      if (iree_status_is_ok(status)) {
-        status = iree_hal_semaphore_list_wait(
-            fill_signal, iree_infinite_timeout(), IREE_ASYNC_WAIT_FLAG_NONE);
-      }
+      status = ZeroDeviceBuffer(buffer);
     }
     if (iree_status_is_ok(status)) {
       *out_buffer = buffer;

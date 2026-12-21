@@ -8,6 +8,7 @@
 #define IREE_HAL_CTS_UTIL_PROFILE_TEST_UTIL_H_
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "iree/hal/api.h"
@@ -110,6 +111,30 @@ struct TestProfileSink {
 
   // Event relationship records copied from EVENT_RELATIONSHIPS chunks.
   std::vector<iree_hal_profile_event_relationship_record_t> event_relationships;
+
+  struct Counter {
+    // Placement of the counter's values in every sample.
+    iree_hal_profile_counter_record_t record;
+    // Name the session selected the counter by.
+    std::string name;
+  };
+
+  // Counter descriptions copied from COUNTERS chunks.
+  std::vector<Counter> counters;
+
+  struct CounterSample {
+    // Attribution of the sample.
+    iree_hal_profile_counter_sample_record_t record;
+    // Values of all counters.
+    std::vector<uint64_t> values;
+  };
+
+  // Samples copied from COUNTER_SAMPLES chunks.
+  std::vector<CounterSample> counter_samples;
+
+  // Accounts copied from COLLECTIONS chunks, without their messages. A later
+  // record replaces an earlier one of the same family.
+  std::vector<iree_hal_profile_collection_record_t> collections;
 
   // Executable identifiers copied from EXECUTABLES chunks.
   std::vector<uint64_t> executable_ids;

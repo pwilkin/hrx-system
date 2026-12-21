@@ -67,6 +67,22 @@ static iree_status_t TestProfileSinkBeginSession(
   return iree_ok_status();
 }
 
+// Copies the fixed part of a record that starts with its own length.
+static iree_status_t CopyRecord(iree_const_byte_span_t contents,
+                                iree_host_size_t offset,
+                                iree_host_size_t length, void* out_record) {
+  uint32_t record_length = 0;
+  if (contents.data_length - offset >= length) {
+    std::memcpy(&record_length, contents.data + offset, sizeof(record_length));
+  }
+  if (record_length < length || record_length > contents.data_length - offset) {
+    return iree_make_status(IREE_STATUS_DATA_LOSS,
+                            "profile chunk ends inside a record");
+  }
+  std::memcpy(out_record, contents.data + offset, length);
+  return iree_ok_status();
+}
+
 static iree_status_t TestProfileSinkWrite(
     iree_hal_profile_sink_t* sink,
     const iree_hal_profile_chunk_metadata_t* metadata,
@@ -501,6 +517,42 @@ static iree_status_t TestProfileSinkWrite(
     test_sink->event_relationships.insert(test_sink->event_relationships.end(),
                                           records, records + record_count);
     ++test_sink->event_relationship_count;
+  } else if (iree_string_view_equal(metadata->content_type,
+                                    IREE_HAL_PROFILE_CONTENT_TYPE_COUNTERS)) {
+    for (iree_host_size_t offset = 0; offset < iovecs[0].data_length;) {
+      TestProfileSink::Counter counter;
+      IREE_RETURN_IF_ERROR(CopyRecord(iovecs[0], offset, sizeof(counter.record),
+                                      &counter.record));
+      counter.name.assign(reinterpret_cast<const char*>(
+                              iovecs[0].data + offset + sizeof(counter.record) +
+                              counter.record.block_name_length),
+                          counter.record.name_length);
+      offset += counter.record.record_length;
+      test_sink->counters.push_back(std::move(counter));
+    }
+  } else if (iree_string_view_equal(
+                 metadata->content_type,
+                 IREE_HAL_PROFILE_CONTENT_TYPE_COUNTER_SAMPLES)) {
+    for (iree_host_size_t offset = 0; offset < iovecs[0].data_length;) {
+      TestProfileSink::CounterSample sample;
+      IREE_RETURN_IF_ERROR(
+          CopyRecord(iovecs[0], offset, sizeof(sample.record), &sample.record));
+      const uint64_t* values = reinterpret_cast<const uint64_t*>(
+          iovecs[0].data + offset + sizeof(sample.record));
+      sample.values.assign(values, values + sample.record.sample_value_count);
+      offset += sample.record.record_length;
+      test_sink->counter_samples.push_back(std::move(sample));
+    }
+  } else if (iree_string_view_equal(
+                 metadata->content_type,
+                 IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS)) {
+    for (iree_host_size_t offset = 0; offset < iovecs[0].data_length;) {
+      iree_hal_profile_collection_record_t record;
+      IREE_RETURN_IF_ERROR(
+          CopyRecord(iovecs[0], offset, sizeof(record), &record));
+      offset += record.record_length;
+      test_sink->collections.push_back(record);
+    }
   }
 
   return iree_ok_status();

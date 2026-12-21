@@ -171,6 +171,18 @@ iree_runtime_cc_library(
 )
 
 iree_runtime_cc_library(
+    name = "counter_sampling_test",
+    testonly = True,
+    srcs = ["counter_sampling_test.cc"],
+    deps = [
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/hal/cts/util:profile_test_util",
+        "//runtime/src/iree/hal/cts/util:test_base",
+    ],
+    alwayslink = True,
+)
+
+iree_runtime_cc_library(
     name = "timestamp_test",
     testonly = True,
     srcs = ["timestamp_test.cc"],
@@ -228,6 +240,7 @@ iree_runtime_cc_library(
     testonly = True,
     deps = [
         ":capture_test",
+        ":counter_sampling_test",
         ":dispatch_constants_bindings_test",
         ":dispatch_constants_test",
         ":dispatch_indirect_parameters_test",
