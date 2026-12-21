@@ -13,6 +13,8 @@
 #include "iree/hal/buffer.h"
 #include "iree/hal/command_buffer.h"
 #include "iree/hal/detail.h"
+#include "iree/hal/profile_schema.h"
+#include "iree/hal/profile_sink.h"
 #include "iree/hal/resource.h"
 
 //===----------------------------------------------------------------------===//
@@ -277,6 +279,82 @@ IREE_API_EXPORT iree_status_t iree_hal_device_wait_semaphores(
   return status;
 }
 
+// Tells readers of the profile which families the caller gave up on.
+static iree_status_t iree_hal_device_profiling_write_omissions(
+    const iree_hal_device_profiling_options_t* options,
+    iree_hal_profile_session_id_t session_id) {
+  iree_hal_profile_chunk_metadata_t metadata =
+      iree_hal_profile_chunk_metadata_default();
+  metadata.content_type = IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS;
+  metadata.name = IREE_SV("omissions");
+  metadata.session_id = session_id;
+  iree_status_t status = iree_ok_status();
+  for (iree_host_size_t i = 0;
+       i < options->omission_count && iree_status_is_ok(status); ++i) {
+    const iree_hal_profile_omission_t* omission = &options->omissions[i];
+    const iree_host_size_t message_length =
+        iree_min(omission->message.size, (iree_host_size_t)4096);
+    iree_hal_profile_collection_record_t record =
+        iree_hal_profile_collection_record_default();
+    record.record_length += (uint32_t)message_length;
+    record.data_family = omission->data_family;
+    record.state = IREE_HAL_PROFILE_COLLECTION_STATE_OMITTED;
+    record.reasons = IREE_HAL_PROFILE_COLLECTION_REASON_REJECTED;
+    record.status_code = (uint32_t)omission->status_code;
+    record.message_length = (uint32_t)message_length;
+    const iree_const_byte_span_t spans[] = {
+        iree_make_const_byte_span(&record, sizeof(record)),
+        iree_make_const_byte_span(omission->message.data, message_length),
+    };
+    status = iree_hal_profile_sink_write(options->sink, &metadata,
+                                         message_length ? 2 : 1, spans);
+  }
+  return status;
+}
+
+// Records a device that collects nothing as a finished session.
+static iree_status_t iree_hal_device_profiling_write_omitted_session(
+    iree_hal_device_t* device,
+    const iree_hal_device_profiling_options_t* options,
+    iree_hal_profile_session_id_t session_id) {
+  iree_hal_profile_chunk_metadata_t metadata =
+      iree_hal_profile_chunk_metadata_default();
+  metadata.content_type = IREE_HAL_PROFILE_CONTENT_TYPE_SESSION;
+  metadata.name = iree_hal_device_id(device);
+  metadata.session_id = session_id;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_profile_sink_begin_session(options->sink, &metadata));
+  iree_status_t status =
+      iree_hal_device_profiling_write_omissions(options, session_id);
+  const iree_status_code_t code = iree_status_code(status);
+  return iree_status_join(status, iree_hal_profile_sink_end_session(
+                                      options->sink, &metadata, code));
+}
+
+static iree_status_t iree_hal_device_profiling_verify_omissions(
+    const iree_hal_device_profiling_options_t* options) {
+  if (!options->omission_count) {
+    return iree_ok_status();
+  }
+  if (!options->omissions || !options->sink) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "profiling omissions require an omissions array and a profile sink");
+  }
+  for (iree_host_size_t i = 0; i < options->omission_count; ++i) {
+    const uint64_t family = options->omissions[i].data_family;
+    if (!iree_is_power_of_two_uint64(family) ||
+        iree_any_bit_set(options->data_families, family)) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "profiling omission %" PRIhsz " (0x%" PRIx64
+          ") must name one data family that is not requested",
+          i, family);
+    }
+  }
+  return iree_ok_status();
+}
+
 IREE_API_EXPORT iree_status_t iree_hal_device_profiling_begin(
     iree_hal_device_t* device,
     const iree_hal_device_profiling_options_t* options) {
@@ -373,15 +451,29 @@ IREE_API_EXPORT iree_status_t iree_hal_device_profiling_begin(
         IREE_STATUS_INVALID_ARGUMENT,
         "HAL-native profiling with requested data requires a profile sink");
   }
-  if (!data_requested) {
+  IREE_RETURN_IF_ERROR(iree_hal_device_profiling_verify_omissions(options));
+  if (!data_requested && !options->omission_count) {
     return iree_ok_status();
   }
 
   IREE_TRACE_ZONE_BEGIN(z0);
   const iree_hal_profile_session_id_t session_id = iree_atomic_fetch_add(
       &iree_hal_device_next_profile_session_id, 1, iree_memory_order_relaxed);
-  iree_status_t status =
-      _VTABLE_DISPATCH(device, profiling_begin)(device, options, session_id);
+  iree_status_t status = iree_ok_status();
+  if (data_requested) {
+    status =
+        _VTABLE_DISPATCH(device, profiling_begin)(device, options, session_id);
+    if (iree_status_is_ok(status)) {
+      status = iree_hal_device_profiling_write_omissions(options, session_id);
+      if (!iree_status_is_ok(status)) {
+        status = iree_status_join(
+            status, _VTABLE_DISPATCH(device, profiling_end)(device));
+      }
+    }
+  } else {
+    status = iree_hal_device_profiling_write_omitted_session(device, options,
+                                                             session_id);
+  }
   IREE_TRACE_ZONE_END(z0);
   return status;
 }

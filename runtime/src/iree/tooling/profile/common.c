@@ -108,6 +108,134 @@ void iree_profile_fprint_hash_hex(FILE* file, const uint64_t hash[2]) {
   fprintf(file, "%016" PRIx64 "%016" PRIx64, hash[0], hash[1]);
 }
 
+static const char* iree_profile_collection_state_name(
+    iree_hal_profile_collection_state_t state) {
+  switch (state) {
+    case IREE_HAL_PROFILE_COLLECTION_STATE_NONE:
+      return "none";
+    case IREE_HAL_PROFILE_COLLECTION_STATE_COMPLETE:
+      return "complete";
+    case IREE_HAL_PROFILE_COLLECTION_STATE_PARTIAL:
+      return "partial";
+    case IREE_HAL_PROFILE_COLLECTION_STATE_OMITTED:
+      return "omitted";
+    default:
+      return "unknown";
+  }
+}
+
+static const char* iree_profile_collection_attribution_name(
+    iree_hal_profile_collection_attribution_t attribution) {
+  switch (attribution) {
+    case IREE_HAL_PROFILE_COLLECTION_ATTRIBUTION_NONE:
+      return "none";
+    case IREE_HAL_PROFILE_COLLECTION_ATTRIBUTION_DEVICE:
+      return "device";
+    case IREE_HAL_PROFILE_COLLECTION_ATTRIBUTION_OPERATION:
+      return "operation";
+    default:
+      return "unknown";
+  }
+}
+
+// Name of each iree_hal_profile_collection_reason_bits_e bit.
+static const char* const iree_profile_collection_reason_names[] = {
+    "rejected",       "limit", "capacity", "recording", "application_capture",
+    "invalid_result", "busy",
+};
+
+static void iree_profile_fprint_collection_reasons(
+    FILE* file, iree_hal_profile_collection_reasons_t reasons,
+    const char* quote) {
+  const char* separator = "";
+  for (uint32_t i = 0; i < 32; ++i) {
+    if (reasons & (UINT32_C(1) << i)) {
+      fprintf(file, "%s%s%s%s", separator, quote,
+              i < IREE_ARRAYSIZE(iree_profile_collection_reason_names)
+                  ? iree_profile_collection_reason_names[i]
+                  : "unknown",
+              quote);
+      separator = ",";
+    }
+  }
+}
+
+void iree_profile_fprint_json_collection_fields(
+    FILE* file, const iree_hal_profile_collection_record_t* collection,
+    iree_string_view_t message) {
+  const iree_hal_profile_collection_flags_t flags = collection->flags;
+  fprintf(file,
+          ",\"data_family\":\"%s\",\"data_family_value\":%" PRIu64
+          ",\"physical_device_ordinal\":%u,\"counter_set_id\":%" PRIu64
+          ",\"state\":\"%s\",\"state_value\":%u,\"reasons\":[",
+          iree_hal_device_profiling_data_family_name(collection->data_family),
+          collection->data_family, collection->physical_device_ordinal,
+          collection->counter_set_id,
+          iree_profile_collection_state_name(collection->state),
+          collection->state);
+  iree_profile_fprint_collection_reasons(file, collection->reasons, "\"");
+  fprintf(
+      file,
+      "],\"reasons_value\":%u,\"attribution\":\"%s\",\"flags\":%u"
+      ",\"stable_clocks\":%s,\"unverified\":%s,\"detects_contention\":%s"
+      ",\"selected\":%" PRIu64 ",\"delivered\":%" PRIu64 ",\"skipped\":%" PRIu64
+      ",\"lost\":%" PRIu64 ",\"contended\":%" PRIu64
+      ",\"operation_limit\":%" PRIu64
+      ",\"status_code\":%u,\"status\":\"%s\",\"message\":",
+      collection->reasons,
+      iree_profile_collection_attribution_name(collection->attribution), flags,
+      flags & IREE_HAL_PROFILE_COLLECTION_FLAG_STABLE_CLOCKS ? "true" : "false",
+      flags & IREE_HAL_PROFILE_COLLECTION_FLAG_UNVERIFIED ? "true" : "false",
+      flags & IREE_HAL_PROFILE_COLLECTION_FLAG_DETECTS_CONTENTION ? "true"
+                                                                  : "false",
+      collection->selected_count, collection->delivered_count,
+      collection->skipped_count, collection->lost_count,
+      collection->contended_count, collection->operation_limit,
+      collection->status_code,
+      iree_profile_status_code_name(collection->status_code));
+  iree_profile_fprint_json_string(file, message);
+}
+
+void iree_profile_fprint_text_collection(
+    FILE* file, iree_hal_profile_session_id_t session_id,
+    const iree_hal_profile_collection_record_t* collection,
+    iree_string_view_t message) {
+  fprintf(file, "session=%" PRIu64, session_id);
+  if (collection->physical_device_ordinal != UINT32_MAX) {
+    fprintf(file, " device[%u]", collection->physical_device_ordinal);
+  }
+  fprintf(file, " %s: %s",
+          iree_hal_device_profiling_data_family_name(collection->data_family),
+          iree_profile_collection_state_name(collection->state));
+  if (collection->state != IREE_HAL_PROFILE_COLLECTION_STATE_OMITTED) {
+    fprintf(file,
+            " selected=%" PRIu64 " delivered=%" PRIu64 " skipped=%" PRIu64
+            " lost=%" PRIu64 " contended=%" PRIu64 " attribution=%s",
+            collection->selected_count, collection->delivered_count,
+            collection->skipped_count, collection->lost_count,
+            collection->contended_count,
+            iree_profile_collection_attribution_name(collection->attribution));
+  }
+  if (collection->flags & IREE_HAL_PROFILE_COLLECTION_FLAG_STABLE_CLOCKS) {
+    fputs(" stable_clocks", file);
+  }
+  if (collection->flags & IREE_HAL_PROFILE_COLLECTION_FLAG_UNVERIFIED) {
+    fputs(" unverified", file);
+  }
+  if (collection->reasons) {
+    fputs(" reasons=", file);
+    iree_profile_fprint_collection_reasons(file, collection->reasons, "");
+  }
+  if (collection->status_code) {
+    fprintf(file, " status=%s",
+            iree_profile_status_code_name(collection->status_code));
+  }
+  if (!iree_string_view_is_empty(message)) {
+    fprintf(file, " (%.*s)", (int)message.size, message.data);
+  }
+  fputc('\n', file);
+}
+
 bool iree_profile_key_matches(iree_string_view_t key,
                               iree_string_view_t filter) {
   if (iree_string_view_is_empty(filter) ||

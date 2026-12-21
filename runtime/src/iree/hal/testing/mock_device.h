@@ -60,6 +60,11 @@ typedef struct iree_hal_mock_device_options_t {
 
   // Enables metadata-only mock executable target advertisement and loading.
   bool executable_loading_enabled;
+
+  // Data families a profiling session may request. The session forwards its
+  // begin and end to the sink and collects nothing. A request for any other
+  // family fails with IREE_STATUS_UNIMPLEMENTED before touching the sink.
+  iree_hal_device_profiling_data_families_t profiling_data_families;
 } iree_hal_mock_device_options_t;
 
 // Initializes |out_options| with safe defaults and an empty identifier.

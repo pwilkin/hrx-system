@@ -85,6 +85,13 @@ iree_status_t iree_profile_typed_record_parse(
     iree_host_size_t payload_offset, iree_host_size_t minimum_record_length,
     iree_host_size_t record_index, iree_profile_typed_record_t* out_record);
 
+// Parses one record of a COLLECTIONS chunk. |out_message| borrows the record's
+// trailing text.
+iree_status_t iree_profile_collection_record_parse(
+    const iree_profile_typed_record_t* typed_record,
+    iree_hal_profile_collection_record_t* out_record,
+    iree_string_view_t* out_message);
+
 // Parses the single executable trace artifact carried by |chunk|.
 //
 // Executable trace chunks are intentionally not generic packed typed-record

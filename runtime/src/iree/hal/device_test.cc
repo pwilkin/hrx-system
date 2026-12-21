@@ -4,7 +4,9 @@
 // See https://llvm.org/LICENSE.txt for license information.
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 
+#include <cstring>
 #include <string>
+#include <vector>
 
 #include "iree/hal/api.h"
 #include "iree/hal/testing/mock_device.h"
@@ -13,6 +15,13 @@
 
 namespace iree::hal {
 namespace {
+
+// One collection record with the session and message it arrived with.
+struct WrittenCollection {
+  iree_hal_profile_session_id_t session_id;
+  iree_hal_profile_collection_record_t record;
+  std::string message;
+};
 
 struct CountingProfileSink {
   // HAL resource header for the sink.
@@ -24,6 +33,16 @@ struct CountingProfileSink {
   int write_count = 0;
   // Number of end-session callbacks observed.
   int end_count = 0;
+  // Session of the last begin-session callback.
+  iree_hal_profile_session_id_t begin_session_id =
+      IREE_HAL_PROFILE_SESSION_ID_NONE;
+  // Session of the last end-session callback.
+  iree_hal_profile_session_id_t end_session_id =
+      IREE_HAL_PROFILE_SESSION_ID_NONE;
+  // Collection records in write order.
+  std::vector<WrittenCollection> collections;
+  // Status code every write callback fails with.
+  iree_status_code_t write_status_code = IREE_STATUS_OK;
 };
 
 static CountingProfileSink* CountingProfileSinkCast(
@@ -38,8 +57,8 @@ static void CountingProfileSinkDestroy(iree_hal_profile_sink_t* sink) {
 static iree_status_t CountingProfileSinkBeginSession(
     iree_hal_profile_sink_t* sink,
     const iree_hal_profile_chunk_metadata_t* metadata) {
-  (void)metadata;
   ++CountingProfileSinkCast(sink)->begin_count;
+  CountingProfileSinkCast(sink)->begin_session_id = metadata->session_id;
   return iree_ok_status();
 }
 
@@ -47,20 +66,39 @@ static iree_status_t CountingProfileSinkWrite(
     iree_hal_profile_sink_t* sink,
     const iree_hal_profile_chunk_metadata_t* metadata,
     iree_host_size_t iovec_count, const iree_const_byte_span_t* iovecs) {
-  (void)metadata;
-  (void)iovec_count;
-  (void)iovecs;
-  ++CountingProfileSinkCast(sink)->write_count;
-  return iree_ok_status();
+  CountingProfileSink* counting_sink = CountingProfileSinkCast(sink);
+  ++counting_sink->write_count;
+  if (iree_string_view_equal(metadata->content_type,
+                             IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS)) {
+    std::string payload;
+    for (iree_host_size_t i = 0; i < iovec_count; ++i) {
+      payload.append(reinterpret_cast<const char*>(iovecs[i].data),
+                     iovecs[i].data_length);
+    }
+    WrittenCollection collection = {};
+    collection.session_id = metadata->session_id;
+    if (payload.size() < sizeof(collection.record)) {
+      return iree_make_status(IREE_STATUS_DATA_LOSS);
+    }
+    memcpy(&collection.record, payload.data(), sizeof(collection.record));
+    if (collection.record.record_length != payload.size() ||
+        collection.record.message_length !=
+            payload.size() - sizeof(collection.record)) {
+      return iree_make_status(IREE_STATUS_DATA_LOSS);
+    }
+    collection.message = payload.substr(sizeof(collection.record));
+    counting_sink->collections.push_back(collection);
+  }
+  return iree_status_from_code(counting_sink->write_status_code);
 }
 
 static iree_status_t CountingProfileSinkEndSession(
     iree_hal_profile_sink_t* sink,
     const iree_hal_profile_chunk_metadata_t* metadata,
     iree_status_code_t session_status_code) {
-  (void)metadata;
   (void)session_status_code;
   ++CountingProfileSinkCast(sink)->end_count;
+  CountingProfileSinkCast(sink)->end_session_id = metadata->session_id;
   return iree_ok_status();
 }
 
@@ -413,6 +451,140 @@ TEST_F(DeviceProfilingTest, BeginUnsupportedBackendDoesNotTouchSink) {
   EXPECT_EQ(0, sink.end_count);
 }
 
+TEST_F(DeviceProfilingTest, BeginRejectsInvalidOmissions) {
+  CountingProfileSink sink = {};
+  CountingProfileSinkInitialize(&sink);
+  iree_hal_profile_omission_t omission = {};
+  omission.data_family = IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
+  omission.status_code = IREE_STATUS_UNIMPLEMENTED;
+
+  iree_hal_device_profiling_options_t options = {0};
+  options.sink = CountingProfileSinkAsBase(&sink);
+  options.omission_count = 1;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Begin(&options));
+
+  options.omissions = &omission;
+  options.sink = NULL;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Begin(&options));
+
+  options.sink = CountingProfileSinkAsBase(&sink);
+  omission.data_family = IREE_HAL_DEVICE_PROFILING_DATA_NONE;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Begin(&options));
+  omission.data_family = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS |
+                         IREE_HAL_DEVICE_PROFILING_DATA_MEMORY_EVENTS;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Begin(&options));
+
+  // A requested family cannot also be omitted.
+  omission.data_family = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
+  options.data_families = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT, Begin(&options));
+
+  EXPECT_EQ(0, sink.begin_count);
+  EXPECT_EQ(0, sink.write_count);
+}
+
+TEST_F(DeviceProfilingTest, BeginRecordsDeviceWithoutAnyFamily) {
+  CountingProfileSink sink = {};
+  CountingProfileSinkInitialize(&sink);
+  iree_hal_profile_omission_t omissions[2] = {};
+  omissions[0].data_family = IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS;
+  omissions[0].status_code = IREE_STATUS_UNIMPLEMENTED;
+  omissions[0].message = IREE_SV("no dispatch timestamps");
+  omissions[1].data_family = IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
+  omissions[1].status_code = IREE_STATUS_UNAVAILABLE;
+
+  iree_hal_device_profiling_options_t options = {0};
+  options.sink = CountingProfileSinkAsBase(&sink);
+  options.omission_count = IREE_ARRAYSIZE(omissions);
+  options.omissions = omissions;
+  IREE_ASSERT_OK(Begin(&options));
+
+  // The profile holds a finished session although the device never saw one.
+  EXPECT_EQ(IREE_HAL_PROFILE_SESSION_ID_NONE,
+            iree_hal_mock_device_profile_session_id(device_));
+  EXPECT_EQ(1, sink.begin_count);
+  EXPECT_EQ(1, sink.end_count);
+  EXPECT_NE(IREE_HAL_PROFILE_SESSION_ID_NONE, sink.begin_session_id);
+  EXPECT_EQ(sink.begin_session_id, sink.end_session_id);
+  ASSERT_EQ(2u, sink.collections.size());
+  for (size_t i = 0; i < sink.collections.size(); ++i) {
+    const WrittenCollection& collection = sink.collections[i];
+    EXPECT_EQ(sink.begin_session_id, collection.session_id);
+    EXPECT_EQ(omissions[i].data_family, collection.record.data_family);
+    EXPECT_EQ(IREE_HAL_PROFILE_COLLECTION_STATE_OMITTED,
+              collection.record.state);
+    EXPECT_EQ(IREE_HAL_PROFILE_COLLECTION_REASON_REJECTED,
+              collection.record.reasons);
+    EXPECT_EQ((uint32_t)omissions[i].status_code,
+              collection.record.status_code);
+    EXPECT_EQ(UINT32_MAX, collection.record.physical_device_ordinal);
+  }
+  EXPECT_EQ("no dispatch timestamps", sink.collections[0].message);
+  EXPECT_EQ("", sink.collections[1].message);
+}
+
+TEST_F(DeviceProfilingTest, BeginRecordsOmissionsBesideAcceptedFamilies) {
+  iree_hal_mock_device_options_t mock_options;
+  iree_hal_mock_device_options_initialize(&mock_options);
+  mock_options.profiling_data_families =
+      IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
+  iree_hal_device_t* device = NULL;
+  IREE_ASSERT_OK(iree_hal_mock_device_create(&mock_options,
+                                             iree_allocator_system(), &device));
+
+  CountingProfileSink sink = {};
+  CountingProfileSinkInitialize(&sink);
+  iree_hal_profile_omission_t omission = {};
+  omission.data_family = IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
+  omission.status_code = IREE_STATUS_UNAVAILABLE;
+  omission.message = IREE_SV("counter in use");
+  iree_hal_device_profiling_options_t options = {0};
+  options.data_families = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
+  options.sink = CountingProfileSinkAsBase(&sink);
+  options.omission_count = 1;
+  options.omissions = &omission;
+  IREE_ASSERT_OK(iree_hal_device_profiling_begin(device, &options));
+
+  EXPECT_EQ(1, sink.begin_count);
+  EXPECT_EQ(0, sink.end_count);
+  ASSERT_EQ(1u, sink.collections.size());
+  EXPECT_EQ(iree_hal_mock_device_profile_session_id(device),
+            sink.collections[0].session_id);
+  EXPECT_EQ("counter in use", sink.collections[0].message);
+  IREE_EXPECT_OK(iree_hal_device_profiling_end(device));
+  EXPECT_EQ(1, sink.end_count);
+
+  iree_hal_device_release(device);
+}
+
+TEST_F(DeviceProfilingTest, BeginEndsSessionWhenOmissionsCannotBeWritten) {
+  iree_hal_mock_device_options_t mock_options;
+  iree_hal_mock_device_options_initialize(&mock_options);
+  mock_options.profiling_data_families =
+      IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
+  iree_hal_device_t* device = NULL;
+  IREE_ASSERT_OK(iree_hal_mock_device_create(&mock_options,
+                                             iree_allocator_system(), &device));
+
+  CountingProfileSink sink = {};
+  CountingProfileSinkInitialize(&sink);
+  sink.write_status_code = IREE_STATUS_RESOURCE_EXHAUSTED;
+  iree_hal_profile_omission_t omission = {};
+  omission.data_family = IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
+  omission.status_code = IREE_STATUS_UNAVAILABLE;
+  iree_hal_device_profiling_options_t options = {0};
+  options.data_families = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
+  options.sink = CountingProfileSinkAsBase(&sink);
+  options.omission_count = 1;
+  options.omissions = &omission;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_RESOURCE_EXHAUSTED,
+                        iree_hal_device_profiling_begin(device, &options));
+  EXPECT_EQ(1, sink.begin_count);
+  EXPECT_EQ(1, sink.end_count);
+
+  iree_hal_device_release(device);
+}
+
 TEST_F(DeviceProfilingTest, BeginAssignsUniqueSessionIdsAcrossDevices) {
   iree_hal_mock_device_options_t mock_options;
   iree_hal_mock_device_options_initialize(&mock_options);
@@ -482,6 +654,15 @@ TEST(DeviceProfilingOptionsTest, CloneOwnsBorrowedStringsAndArrays) {
   source_options.counter_set_count = 1;
   source_options.counter_sets = &counter_set;
 
+  std::string omission_message = "no traces";
+  iree_hal_profile_omission_t omission = {};
+  omission.data_family = IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES;
+  omission.status_code = IREE_STATUS_UNIMPLEMENTED;
+  omission.message =
+      iree_make_string_view(omission_message.data(), omission_message.size());
+  source_options.omission_count = 1;
+  source_options.omissions = &omission;
+
   iree_hal_device_profiling_options_t cloned_options = {0};
   iree_hal_device_profiling_options_storage_t* storage = NULL;
   IREE_ASSERT_OK(iree_hal_device_profiling_options_clone(
@@ -492,6 +673,7 @@ TEST(DeviceProfilingOptionsTest, CloneOwnsBorrowedStringsAndArrays) {
   counter_set_name.assign("changed_set");
   counter_name0.assign("changed0");
   counter_name1.assign("changed1");
+  omission_message.assign("changed!!");
 
   EXPECT_EQ(cloned_options.flags,
             IREE_HAL_DEVICE_PROFILING_FLAG_LIGHTWEIGHT_STATISTICS);
@@ -506,6 +688,13 @@ TEST(DeviceProfilingOptionsTest, CloneOwnsBorrowedStringsAndArrays) {
       cloned_options.counter_sets[0].counter_names[0], IREE_SV("counter0")));
   EXPECT_TRUE(iree_string_view_equal(
       cloned_options.counter_sets[0].counter_names[1], IREE_SV("counter1")));
+  ASSERT_EQ(1u, cloned_options.omission_count);
+  ASSERT_NE(source_options.omissions, cloned_options.omissions);
+  EXPECT_EQ(IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES,
+            cloned_options.omissions[0].data_family);
+  EXPECT_EQ(IREE_STATUS_UNIMPLEMENTED, cloned_options.omissions[0].status_code);
+  EXPECT_TRUE(iree_string_view_equal(cloned_options.omissions[0].message,
+                                     IREE_SV("no traces")));
 
   iree_hal_device_profiling_options_storage_free(storage,
                                                  iree_allocator_system());

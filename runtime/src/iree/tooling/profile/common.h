@@ -13,6 +13,7 @@
 #include <stdio.h>
 
 #include "iree/base/api.h"
+#include "iree/hal/api.h"
 #include "iree/hal/utils/profile_file.h"
 
 #ifdef __cplusplus
@@ -33,6 +34,18 @@ void iree_profile_fprintf(FILE* file, const char* format, ...);
 
 // Prints |value| as a JSON string literal with control-character escaping.
 void iree_profile_fprint_json_string(FILE* file, iree_string_view_t value);
+
+// Prints the fields of a collection outcome, each with a leading comma, for
+// inclusion in a JSON object. |message| is the record's trailing text.
+void iree_profile_fprint_json_collection_fields(
+    FILE* file, const iree_hal_profile_collection_record_t* collection,
+    iree_string_view_t message);
+
+// Prints a collection outcome as one line of text.
+void iree_profile_fprint_text_collection(
+    FILE* file, iree_hal_profile_session_id_t session_id,
+    const iree_hal_profile_collection_record_t* collection,
+    iree_string_view_t message);
 
 // Prints a two-word 128-bit hash as lower-case hexadecimal.
 void iree_profile_fprint_hash_hex(FILE* file, const uint64_t hash[2]);

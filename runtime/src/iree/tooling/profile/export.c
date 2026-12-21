@@ -1647,6 +1647,37 @@ static iree_status_t iree_profile_export_process_executable_trace_record(
   return iree_ok_status();
 }
 
+static iree_status_t iree_profile_export_process_collection_records(
+    const iree_profile_model_t* model,
+    const iree_hal_profile_file_record_t* record, iree_host_size_t record_index,
+    FILE* file) {
+  (void)model;
+  iree_profile_typed_record_iterator_t iterator;
+  iree_profile_typed_record_iterator_initialize(
+      record, sizeof(iree_hal_profile_collection_record_t), &iterator);
+  iree_status_t status = iree_ok_status();
+  while (iree_status_is_ok(status)) {
+    iree_profile_typed_record_t typed_record;
+    bool has_record = false;
+    status = iree_profile_typed_record_iterator_next(&iterator, &typed_record,
+                                                     &has_record);
+    if (!iree_status_is_ok(status) || !has_record) {
+      break;
+    }
+    iree_hal_profile_collection_record_t collection;
+    iree_string_view_t message = iree_string_view_empty();
+    status = iree_profile_collection_record_parse(&typed_record, &collection,
+                                                  &message);
+    if (iree_status_is_ok(status)) {
+      iree_profile_export_print_prefix(file, "collection", record,
+                                       record_index);
+      iree_profile_fprint_json_collection_fields(file, &collection, message);
+      fputs("}\n", file);
+    }
+  }
+  return status;
+}
+
 typedef iree_status_t (*iree_profile_export_chunk_processor_fn_t)(
     const iree_profile_model_t* model,
     const iree_hal_profile_file_record_t* record, iree_host_size_t record_index,
@@ -1706,6 +1737,8 @@ static iree_status_t iree_profile_export_process_chunk_record(
        iree_profile_export_process_device_metric_sample_records},
       {IREE_HAL_PROFILE_CONTENT_TYPE_EXECUTABLE_TRACES,
        iree_profile_export_process_executable_trace_record},
+      {IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS,
+       iree_profile_export_process_collection_records},
   };
   for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(routes); ++i) {
     if (iree_string_view_equal(record->content_type, routes[i].content_type)) {

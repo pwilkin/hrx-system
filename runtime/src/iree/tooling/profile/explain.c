@@ -981,6 +981,16 @@ static void iree_profile_explain_print_text_hints(
         "incomplete",
         file);
   }
+  for (iree_host_size_t i = 0; i < summary->collection_count; ++i) {
+    const iree_profile_collection_summary_t* collection =
+        &summary->collections[i];
+    if (iree_profile_collection_summary_is_incomplete(collection)) {
+      fprintf(file, "  [warning] collection: ");
+      iree_profile_fprint_text_collection(file, collection->session_id,
+                                          &collection->record,
+                                          collection->message);
+    }
+  }
   if (summary->non_ok_session_end_count != 0) {
     fprintf(file,
             "  [error] session: %" PRIu64
@@ -1432,6 +1442,19 @@ static void iree_profile_explain_print_jsonl_hints(
         "truncated chunks were present; timing and lifecycle totals may be "
         "incomplete",
         file);
+  }
+  for (iree_host_size_t i = 0; i < summary->collection_count; ++i) {
+    const iree_profile_collection_summary_t* collection =
+        &summary->collections[i];
+    if (iree_profile_collection_summary_is_incomplete(collection)) {
+      fprintf(file,
+              "{\"type\":\"explain_hint\",\"severity\":\"warning\""
+              ",\"category\":\"collection\",\"session_id\":%" PRIu64,
+              collection->session_id);
+      iree_profile_fprint_json_collection_fields(file, &collection->record,
+                                                 collection->message);
+      fputs("}\n", file);
+    }
   }
   if (summary->non_ok_session_end_count != 0) {
     fprintf(file,

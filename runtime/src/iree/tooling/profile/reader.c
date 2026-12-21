@@ -203,6 +203,22 @@ iree_status_t iree_profile_typed_record_parse(
   return iree_ok_status();
 }
 
+iree_status_t iree_profile_collection_record_parse(
+    const iree_profile_typed_record_t* typed_record,
+    iree_hal_profile_collection_record_t* out_record,
+    iree_string_view_t* out_message) {
+  memcpy(out_record, typed_record->contents.data, sizeof(*out_record));
+  if (out_record->message_length != typed_record->inline_payload.data_length) {
+    return iree_make_status(
+        IREE_STATUS_DATA_LOSS,
+        "collection message length is inconsistent with record length");
+  }
+  *out_message =
+      iree_make_string_view((const char*)typed_record->inline_payload.data,
+                            out_record->message_length);
+  return iree_ok_status();
+}
+
 iree_status_t iree_profile_executable_trace_record_parse(
     const iree_hal_profile_file_record_t* chunk,
     iree_hal_profile_executable_trace_record_t* out_record,

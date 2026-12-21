@@ -408,6 +408,69 @@ class IreeProfileCliTest(unittest.TestCase):
         self.assertTrue(exported_dispatch["duration_scale_available"])
         self.assertGreater(exported_dispatch["duration_ns"], 0)
 
+    def _check_final_collections(self, rows):
+        # Only the last outcome of each family remains.
+        counters, traces = rows
+        self.assertEqual(counters["data_family"], "counters")
+        self.assertEqual(counters["state"], "partial")
+        self.assertEqual(counters["reasons"], ["limit", "recording"])
+        self.assertEqual(counters["attribution"], "device")
+        self.assertTrue(counters["stable_clocks"])
+        self.assertTrue(counters["detects_contention"])
+        self.assertFalse(counters["unverified"])
+        self.assertEqual(
+            [
+                counters[name]
+                for name in ("selected", "delivered", "skipped", "lost", "contended")
+            ],
+            [9, 3, 5, 1, 2],
+        )
+        self.assertEqual(counters["operation_limit"], 3)
+        self.assertEqual(traces["data_family"], "executable-traces")
+        self.assertEqual(traces["state"], "omitted")
+        self.assertEqual(traces["reasons"], ["rejected"])
+        self.assertEqual(traces["status"], "UNIMPLEMENTED")
+        self.assertEqual(traces["message"], 'traces need "native" queues')
+
+    def test_missing_data_is_explained(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile_path = self._create_profile(directory)
+            summary_rows = self._profile_jsonl(profile_path, "summary")
+            explain_rows = self._profile_jsonl(profile_path, "explain")
+            export_rows = self._export_jsonl(profile_path)
+            summary_text = _run_checked(
+                [self.iree_profile, "summary", profile_path]
+            ).stdout
+            explain_text = _run_checked(
+                [self.iree_profile, "explain", profile_path]
+            ).stdout
+
+        self.assertEqual(_find_row(summary_rows, "summary")["collection_chunks"], 2)
+        self._check_final_collections(_find_rows(summary_rows, "collection"))
+        self._check_final_collections(
+            [
+                row
+                for row in _find_rows(explain_rows, "explain_hint")
+                if row["category"] == "collection"
+            ]
+        )
+
+        # The export keeps every outcome in the order the session wrote them.
+        exported = _find_rows(export_rows, "collection")
+        self.assertEqual(
+            [row["state"] for row in exported], ["complete", "partial", "omitted"]
+        )
+        self._check_final_collections(exported[1:])
+
+        partial = "counters: partial selected=9 delivered=3 skipped=5 lost=1"
+        omitted = (
+            "executable-traces: omitted reasons=rejected status=UNIMPLEMENTED "
+            '(traces need "native" queues)'
+        )
+        for text in (summary_text, explain_text):
+            self.assertIn(partial, text)
+            self.assertIn(omitted, text)
+
     def test_explain_uses_host_dispatch_spans_without_device_dispatches(self):
         with tempfile.TemporaryDirectory() as directory:
             profile_path = self._create_profile(directory, "--omit_dispatch_events")

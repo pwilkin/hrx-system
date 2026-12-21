@@ -661,7 +661,9 @@ IREE_API_EXPORT iree_status_t iree_hal_device_wait_semaphores(
     iree_async_wait_flags_t flags);
 
 // Begins a HAL-native structured profiling session on |device| with |options|.
-// A zero data-family set is a valid no-op and starts no session.
+// A zero data-family set is a valid no-op and starts no session. With
+// |options->omissions| it instead writes a finished session that records what
+// the device does not collect.
 //
 // A successful nonzero begin creates one active session on the device until
 // iree_hal_device_profiling_end is called. Nested begin calls must fail with

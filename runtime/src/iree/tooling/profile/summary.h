@@ -88,6 +88,16 @@ typedef struct iree_profile_device_metric_summary_t {
   uint64_t invalid_sample_record_count;
 } iree_profile_device_metric_summary_t;
 
+// Latest outcome of one data family on one device.
+typedef struct iree_profile_collection_summary_t {
+  // Profiling session owning all session-local keys in |record|.
+  iree_hal_profile_session_id_t session_id;
+  // Last record with this key.
+  iree_hal_profile_collection_record_t record;
+  // Trailing text of |record|, borrowed from the mapped profile bundle.
+  iree_string_view_t message;
+} iree_profile_collection_summary_t;
+
 typedef struct iree_profile_summary_t {
   // Host allocator used for dynamic summary arrays.
   iree_allocator_t host_allocator;
@@ -209,6 +219,14 @@ typedef struct iree_profile_summary_t {
   uint64_t executable_trace_record_count;
   // Raw executable trace bytes referenced by trace records.
   uint64_t executable_trace_data_bytes;
+  // Collection outcome chunks parsed.
+  uint64_t collection_chunk_count;
+  // Dynamic array of latest collection outcomes, a few per device.
+  iree_profile_collection_summary_t* collections;
+  // Number of valid entries in |collections|.
+  iree_host_size_t collection_count;
+  // Capacity of |collections| in entries.
+  iree_host_size_t collection_capacity;
   // Chunk records with unknown content types.
   uint64_t unknown_chunk_count;
 } iree_profile_summary_t;
@@ -219,6 +237,10 @@ void iree_profile_summary_initialize(iree_allocator_t host_allocator,
 
 // Releases dynamic arrays owned by |summary|.
 void iree_profile_summary_deinitialize(iree_profile_summary_t* summary);
+
+// Returns whether |collection| lacks data the capture asked for.
+bool iree_profile_collection_summary_is_incomplete(
+    const iree_profile_collection_summary_t* collection);
 
 // Processes one profile file record and updates bundle-wide counters.
 iree_status_t iree_profile_summary_process_record(

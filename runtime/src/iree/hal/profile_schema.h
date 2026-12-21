@@ -101,6 +101,11 @@ extern "C" {
 #define IREE_HAL_PROFILE_CONTENT_TYPE_COUNTER_SAMPLES \
   IREE_SV("application/vnd.iree.hal.profile.counter-samples")
 
+// Content type for packed iree_hal_profile_collection_record_t records, each
+// followed by its message.
+#define IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS \
+  IREE_SV("application/vnd.iree.hal.profile.collections")
+
 // Content type for packed iree_hal_profile_device_metric_source_record_t
 // records.
 #define IREE_HAL_PROFILE_CONTENT_TYPE_DEVICE_METRIC_SOURCES \
@@ -1544,6 +1549,10 @@ enum iree_hal_profile_counter_sample_flag_bits_t {
 
   // |start_tick| and |end_tick| contain a device-tick interval.
   IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_DEVICE_TICK_RANGE = 1u << 2,
+
+  // Another capture or collector used the counters around this sample. The
+  // values may include its work or lose events to its programming.
+  IREE_HAL_PROFILE_COUNTER_SAMPLE_FLAG_CONTENDED = 1u << 3,
 };
 
 // Scope of one emitted hardware counter sample.
@@ -1986,6 +1995,145 @@ iree_hal_profile_executable_trace_record_default(void) {
   return record;
 }
 
+//===----------------------------------------------------------------------===//
+// Collection outcomes
+//===----------------------------------------------------------------------===//
+
+// How much of one requested data family a session delivered.
+typedef uint32_t iree_hal_profile_collection_state_t;
+enum iree_hal_profile_collection_state_e {
+  IREE_HAL_PROFILE_COLLECTION_STATE_NONE = 0u,
+
+  // Every selected operation has its data in the profile.
+  IREE_HAL_PROFILE_COLLECTION_STATE_COMPLETE = 1u,
+
+  // Some selected operations have no data. The counts and reasons say how many
+  // and why.
+  IREE_HAL_PROFILE_COLLECTION_STATE_PARTIAL = 2u,
+
+  // The device did not collect the family. |status_code| and the message give
+  // the cause.
+  IREE_HAL_PROFILE_COLLECTION_STATE_OMITTED = 3u,
+};
+
+// Properties of one collection.
+typedef uint32_t iree_hal_profile_collection_flags_t;
+enum iree_hal_profile_collection_flag_bits_e {
+  IREE_HAL_PROFILE_COLLECTION_FLAG_NONE = 0u,
+
+  // The device's stable profiling clocks were held for the whole session. They
+  // differ from the clocks of an unprofiled run.
+  IREE_HAL_PROFILE_COLLECTION_FLAG_STABLE_CLOCKS = 1u << 0,
+
+  // Part of the measurement was never compared with known work on this exact
+  // hardware.
+  IREE_HAL_PROFILE_COLLECTION_FLAG_UNVERIFIED = 1u << 1,
+
+  // The producer detects other users of the measuring hardware and counts the
+  // affected operations in |contended_count|. Without the flag that count is
+  // unknown and zero.
+  IREE_HAL_PROFILE_COLLECTION_FLAG_DETECTS_CONTENTION = 1u << 2,
+};
+
+// Reasons why selected operations have no data. Several can apply.
+typedef uint32_t iree_hal_profile_collection_reasons_t;
+enum iree_hal_profile_collection_reason_bits_e {
+  IREE_HAL_PROFILE_COLLECTION_REASON_NONE = 0u,
+
+  // The device rejected the family with |status_code|.
+  IREE_HAL_PROFILE_COLLECTION_REASON_REJECTED = 1u << 0,
+
+  // The session reached |operation_limit|.
+  IREE_HAL_PROFILE_COLLECTION_REASON_LIMIT = 1u << 1,
+
+  // The operation or its result did not fit producer storage.
+  IREE_HAL_PROFILE_COLLECTION_REASON_CAPACITY = 1u << 2,
+
+  // The command buffer was recorded without this measurement, usually because
+  // it was recorded before the session began.
+  IREE_HAL_PROFILE_COLLECTION_REASON_RECORDING = 1u << 3,
+
+  // The application's own capture interval used the measuring hardware.
+  IREE_HAL_PROFILE_COLLECTION_REASON_APPLICATION_CAPTURE = 1u << 4,
+
+  // The device did not write a complete result.
+  IREE_HAL_PROFILE_COLLECTION_REASON_INVALID_RESULT = 1u << 5,
+
+  // An earlier measurement still held the measuring hardware or its storage.
+  IREE_HAL_PROFILE_COLLECTION_REASON_BUSY = 1u << 6,
+};
+
+// Which work can contribute to a collection's data.
+typedef uint32_t iree_hal_profile_collection_attribution_t;
+enum iree_hal_profile_collection_attribution_e {
+  // Not stated.
+  IREE_HAL_PROFILE_COLLECTION_ATTRIBUTION_NONE = 0u,
+
+  // Everything the device ran during each measured operation, including other
+  // queues and other processes.
+  IREE_HAL_PROFILE_COLLECTION_ATTRIBUTION_DEVICE = 1u,
+
+  // Only the measured operations.
+  IREE_HAL_PROFILE_COLLECTION_ATTRIBUTION_OPERATION = 2u,
+};
+
+// Outcome of one data family on one device, followed by |message_length| bytes
+// of explanation. The trailing message is not NUL-terminated.
+//
+// A session with a data family that can be incomplete states here what it was
+// asked for, what it delivered, and why the rest is missing. A device that
+// rejects a family the caller marked optional is reported as OMITTED. Counts
+// are cumulative: a later record with the same session, device, |data_family|
+// and |counter_set_id| replaces the earlier one. The three outcomes cover every
+// selected operation that has retired:
+//
+//   selected_count = delivered_count + skipped_count + lost_count
+typedef struct iree_hal_profile_collection_record_t {
+  // Size of this record in bytes for forward-compatible parsing.
+  uint32_t record_length;
+  // Properties of the collection.
+  iree_hal_profile_collection_flags_t flags;
+  // One iree_hal_device_profiling_data_family_bits_t bit.
+  uint64_t data_family;
+  // Counter set the counts refer to, or 0 when the family has none.
+  uint64_t counter_set_id;
+  // Session-local physical device ordinal, or UINT32_MAX for every physical
+  // device of the session.
+  uint32_t physical_device_ordinal;
+  // How much was delivered.
+  iree_hal_profile_collection_state_t state;
+  // Why data is missing; NONE when COMPLETE.
+  iree_hal_profile_collection_reasons_t reasons;
+  // Which work can contribute to the data.
+  iree_hal_profile_collection_attribution_t attribution;
+  // iree_status_code_t of a REJECTED family, otherwise 0.
+  uint32_t status_code;
+  // Byte length of the trailing message.
+  uint32_t message_length;
+  // Retired operations that matched the request and its capture filter.
+  uint64_t selected_count;
+  // Selected operations whose data was kept for the profile.
+  uint64_t delivered_count;
+  // Selected operations that ran without being measured.
+  uint64_t skipped_count;
+  // Selected operations that were measured but whose data was not kept.
+  uint64_t lost_count;
+  // Delivered operations that shared the measuring hardware with another user.
+  uint64_t contended_count;
+  // Most operations the session measures, or 0 without a bound.
+  uint64_t operation_limit;
+} iree_hal_profile_collection_record_t;
+
+// Returns a default collection record.
+static inline iree_hal_profile_collection_record_t
+iree_hal_profile_collection_record_default(void) {
+  iree_hal_profile_collection_record_t record;
+  memset(&record, 0, sizeof(record));
+  record.record_length = sizeof(record);
+  record.physical_device_ordinal = UINT32_MAX;
+  return record;
+}
+
 #define IREE_HAL_PROFILE_ASSERT_RECORD_LAYOUT(record_type, byte_length)     \
   static_assert(sizeof(record_type) == (byte_length),                       \
                 #record_type " size is part of the profile binary format"); \
@@ -2041,6 +2189,7 @@ IREE_HAL_PROFILE_ASSERT_RECORD_LAYOUT(
     iree_hal_profile_device_metric_sample_record_t, 64);
 IREE_HAL_PROFILE_ASSERT_RECORD_LAYOUT(
     iree_hal_profile_executable_trace_record_t, 88);
+IREE_HAL_PROFILE_ASSERT_RECORD_LAYOUT(iree_hal_profile_collection_record_t, 96);
 
 IREE_HAL_PROFILE_ASSERT_FIELD_OFFSET(
     iree_hal_profile_executable_code_object_record_t, data_length, 24);
@@ -2060,6 +2209,8 @@ IREE_HAL_PROFILE_ASSERT_FIELD_OFFSET(
     iree_hal_profile_device_metric_sample_record_t, value_count, 60);
 IREE_HAL_PROFILE_ASSERT_FIELD_OFFSET(iree_hal_profile_executable_trace_record_t,
                                      data_length, 80);
+IREE_HAL_PROFILE_ASSERT_FIELD_OFFSET(iree_hal_profile_collection_record_t,
+                                     message_length, 44);
 
 #undef IREE_HAL_PROFILE_ASSERT_FIELD_OFFSET
 #undef IREE_HAL_PROFILE_ASSERT_RECORD_LAYOUT

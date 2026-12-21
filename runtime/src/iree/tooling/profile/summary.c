@@ -22,6 +22,7 @@ void iree_profile_summary_deinitialize(iree_profile_summary_t* summary) {
   iree_profile_index_deinitialize(&summary->device_index,
                                   summary->host_allocator);
   iree_allocator_free(summary->host_allocator, summary->devices);
+  iree_allocator_free(summary->host_allocator, summary->collections);
   memset(summary, 0, sizeof(*summary));
 }
 
@@ -687,6 +688,74 @@ static iree_status_t iree_profile_summary_process_executable_trace_record(
   return iree_ok_status();
 }
 
+bool iree_profile_collection_summary_is_incomplete(
+    const iree_profile_collection_summary_t* collection) {
+  return collection->record.state ==
+             IREE_HAL_PROFILE_COLLECTION_STATE_PARTIAL ||
+         collection->record.state == IREE_HAL_PROFILE_COLLECTION_STATE_OMITTED;
+}
+
+// Returns the row a later record replaces, or NULL for a new key.
+static iree_profile_collection_summary_t* iree_profile_summary_find_collection(
+    const iree_profile_summary_t* summary,
+    iree_hal_profile_session_id_t session_id,
+    const iree_hal_profile_collection_record_t* record) {
+  for (iree_host_size_t i = 0; i < summary->collection_count; ++i) {
+    iree_profile_collection_summary_t* row = &summary->collections[i];
+    if (row->session_id == session_id &&
+        row->record.data_family == record->data_family &&
+        row->record.counter_set_id == record->counter_set_id &&
+        row->record.physical_device_ordinal ==
+            record->physical_device_ordinal) {
+      return row;
+    }
+  }
+  return NULL;
+}
+
+static iree_status_t iree_profile_summary_process_collection_records(
+    iree_profile_summary_t* summary,
+    const iree_hal_profile_file_record_t* record) {
+  iree_profile_typed_record_iterator_t iterator;
+  iree_profile_typed_record_iterator_initialize(
+      record, sizeof(iree_hal_profile_collection_record_t), &iterator);
+  iree_status_t status = iree_ok_status();
+  while (iree_status_is_ok(status)) {
+    iree_profile_typed_record_t typed_record;
+    bool has_record = false;
+    status = iree_profile_typed_record_iterator_next(&iterator, &typed_record,
+                                                     &has_record);
+    if (!iree_status_is_ok(status) || !has_record) {
+      break;
+    }
+    iree_profile_collection_summary_t collection = {
+        .session_id = record->header.session_id,
+    };
+    status = iree_profile_collection_record_parse(
+        &typed_record, &collection.record, &collection.message);
+    if (!iree_status_is_ok(status)) {
+      continue;
+    }
+    iree_profile_collection_summary_t* row =
+        iree_profile_summary_find_collection(summary, collection.session_id,
+                                             &collection.record);
+    if (!row && summary->collection_count == summary->collection_capacity) {
+      status = iree_allocator_grow_array(
+          summary->host_allocator,
+          iree_max((iree_host_size_t)4, summary->collection_count + 1),
+          sizeof(summary->collections[0]), &summary->collection_capacity,
+          (void**)&summary->collections);
+    }
+    if (iree_status_is_ok(status)) {
+      if (!row) {
+        row = &summary->collections[summary->collection_count++];
+      }
+      *row = collection;
+    }
+  }
+  return status;
+}
+
 static iree_status_t iree_profile_summary_process_queue_event_records(
     iree_profile_summary_t* summary,
     const iree_hal_profile_file_record_t* record) {
@@ -905,6 +974,9 @@ static iree_status_t iree_profile_summary_process_chunk_record(
               IREE_HAL_PROFILE_CONTENT_TYPE_EXECUTABLE_TRACES,
               executable_trace_chunk_count,
               iree_profile_summary_process_executable_trace_record),
+          IREE_PROFILE_SUMMARY_CHUNK_ROUTE(
+              IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS, collection_chunk_count,
+              iree_profile_summary_process_collection_records),
       };
 
   for (iree_host_size_t i = 0;
@@ -1133,8 +1205,8 @@ static void iree_profile_print_summary_text_chunks(
       " counter_sets=%" PRIu64 " counters=%" PRIu64 " counter_samples=%" PRIu64
       " device_metric_sources=%" PRIu64 " device_metric_descriptors=%" PRIu64
       " device_metric_samples=%" PRIu64 " executable_traces=%" PRIu64
-      " unknown=%" PRIu64 " truncated=%" PRIu64 " dropped_records=%" PRIu64
-      "\n",
+      " collections=%" PRIu64 " unknown=%" PRIu64 " truncated=%" PRIu64
+      " dropped_records=%" PRIu64 "\n",
       summary->device_chunk_count, summary->queue_chunk_count,
       summary->executable_chunk_count,
       summary->executable_code_object_chunk_count,
@@ -1153,8 +1225,24 @@ static void iree_profile_print_summary_text_chunks(
       summary->device_metric.source_chunk_count,
       summary->device_metric.descriptor_chunk_count,
       summary->device_metric.sample_chunk_count,
-      summary->executable_trace_chunk_count, summary->unknown_chunk_count,
-      summary->truncated_chunk_count, summary->dropped_record_count);
+      summary->executable_trace_chunk_count, summary->collection_chunk_count,
+      summary->unknown_chunk_count, summary->truncated_chunk_count,
+      summary->dropped_record_count);
+}
+
+static void iree_profile_print_summary_text_collections(
+    const iree_profile_summary_t* summary, FILE* file) {
+  if (!summary->collection_count) {
+    return;
+  }
+  fprintf(file, "collections:\n");
+  for (iree_host_size_t i = 0; i < summary->collection_count; ++i) {
+    const iree_profile_collection_summary_t* collection =
+        &summary->collections[i];
+    fprintf(file, "  ");
+    iree_profile_fprint_text_collection(
+        file, collection->session_id, &collection->record, collection->message);
+  }
 }
 
 static void iree_profile_print_summary_text_metadata_records(
@@ -1347,6 +1435,7 @@ static void iree_profile_print_summary_text(
   iree_profile_print_summary_text_trace_data(summary, file);
   iree_profile_print_summary_text_counter_records(summary, file);
   iree_profile_print_summary_text_device_metric_records(summary, file);
+  iree_profile_print_summary_text_collections(summary, file);
   iree_profile_print_summary_text_devices(summary, file);
 }
 
@@ -1462,7 +1551,8 @@ static void iree_profile_print_summary_jsonl_counter_trace_fields(
       ",\"invalid_device_metric_sample_records\":%" PRIu64
       ",\"executable_trace_chunks\":%" PRIu64
       ",\"executable_trace_records\":%" PRIu64
-      ",\"executable_trace_data_bytes\":%" PRIu64 ",\"unknown_chunks\":%" PRIu64
+      ",\"executable_trace_data_bytes\":%" PRIu64
+      ",\"collection_chunks\":%" PRIu64 ",\"unknown_chunks\":%" PRIu64
       ",\"truncated_chunks\":%" PRIu64 ",\"dropped_records\":%" PRIu64 "}\n",
       summary->counter_set_chunk_count, summary->counter_set_record_count,
       summary->counter_chunk_count, summary->counter_record_count,
@@ -1477,8 +1567,9 @@ static void iree_profile_print_summary_jsonl_counter_trace_fields(
       summary->device_metric.invalid_sample_record_count,
       summary->executable_trace_chunk_count,
       summary->executable_trace_record_count,
-      summary->executable_trace_data_bytes, summary->unknown_chunk_count,
-      summary->truncated_chunk_count, summary->dropped_record_count);
+      summary->executable_trace_data_bytes, summary->collection_chunk_count,
+      summary->unknown_chunk_count, summary->truncated_chunk_count,
+      summary->dropped_record_count);
 }
 
 static void iree_profile_print_summary_jsonl_summary(
@@ -1560,6 +1651,15 @@ static void iree_profile_print_summary_jsonl(
     const iree_profile_summary_t* summary, FILE* file) {
   iree_profile_print_summary_jsonl_summary(summary, file);
   iree_profile_print_summary_jsonl_devices(summary, file);
+  for (iree_host_size_t i = 0; i < summary->collection_count; ++i) {
+    const iree_profile_collection_summary_t* collection =
+        &summary->collections[i];
+    fprintf(file, "{\"type\":\"collection\",\"session_id\":%" PRIu64,
+            collection->session_id);
+    iree_profile_fprint_json_collection_fields(file, &collection->record,
+                                               collection->message);
+    fputs("}\n", file);
+  }
 }
 
 static iree_status_t iree_profile_summary_record(

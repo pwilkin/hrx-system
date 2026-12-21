@@ -15,6 +15,36 @@
 // iree_hal_device_profiling_options_t
 //===----------------------------------------------------------------------===//
 
+IREE_API_EXPORT const char* iree_hal_device_profiling_data_family_name(
+    iree_hal_device_profiling_data_families_t data_family) {
+  switch (data_family) {
+    case IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS:
+      return "queue-events";
+    case IREE_HAL_DEVICE_PROFILING_DATA_HOST_EXECUTION_EVENTS:
+      return "host-execution";
+    case IREE_HAL_DEVICE_PROFILING_DATA_DEVICE_QUEUE_EVENTS:
+      return "device-queue-events";
+    case IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS:
+      return "dispatch-events";
+    case IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES:
+      return "counters";
+    case IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA:
+      return "executable-metadata";
+    case IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES:
+      return "executable-traces";
+    case IREE_HAL_DEVICE_PROFILING_DATA_MEMORY_EVENTS:
+      return "memory-events";
+    case IREE_HAL_DEVICE_PROFILING_DATA_DEVICE_METRICS:
+      return "device-metrics";
+    case IREE_HAL_DEVICE_PROFILING_DATA_COMMAND_REGION_EVENTS:
+      return "command-region-events";
+    case IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_RANGES:
+      return "counter-ranges";
+    default:
+      return "unknown";
+  }
+}
+
 struct iree_hal_device_profiling_options_storage_t {
   // Retained sink referenced by the cloned options, or NULL.
   iree_hal_profile_sink_t* sink;
@@ -104,8 +134,18 @@ IREE_API_EXPORT iree_status_t iree_hal_device_profiling_options_clone(
     }
   }
 
+  if (source_options->omission_count && !source_options->omissions) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "profiling omissions require an omissions array");
+  }
+  for (iree_host_size_t i = 0; i < source_options->omission_count; ++i) {
+    IREE_RETURN_IF_ERROR(iree_hal_device_profiling_options_add_string_storage(
+        source_options->omissions[i].message.size, &string_storage_length));
+  }
+
   iree_host_size_t counter_sets_offset = 0;
   iree_host_size_t counter_names_offset = 0;
+  iree_host_size_t omissions_offset = 0;
   iree_host_size_t string_storage_offset = 0;
   iree_host_size_t total_size = 0;
   IREE_RETURN_IF_ERROR(IREE_STRUCT_LAYOUT(
@@ -115,6 +155,8 @@ IREE_API_EXPORT iree_status_t iree_hal_device_profiling_options_clone(
                         &counter_sets_offset),
       IREE_STRUCT_FIELD(counter_name_total_count, iree_string_view_t,
                         &counter_names_offset),
+      IREE_STRUCT_FIELD(source_options->omission_count,
+                        iree_hal_profile_omission_t, &omissions_offset),
       IREE_STRUCT_FIELD(string_storage_length, char, &string_storage_offset)));
 
   iree_hal_device_profiling_options_storage_t* storage = NULL;
@@ -166,6 +208,19 @@ IREE_API_EXPORT iree_status_t iree_hal_device_profiling_options_clone(
     cloned_options.counter_sets = counter_sets;
   } else {
     cloned_options.counter_sets = NULL;
+  }
+
+  cloned_options.omissions = NULL;
+  if (source_options->omission_count) {
+    iree_hal_profile_omission_t* omissions =
+        (iree_hal_profile_omission_t*)((uint8_t*)storage + omissions_offset);
+    for (iree_host_size_t i = 0; i < source_options->omission_count; ++i) {
+      omissions[i] = source_options->omissions[i];
+      omissions[i].message =
+          iree_hal_device_profiling_options_clone_string_view(
+              source_options->omissions[i].message, &string_storage);
+    }
+    cloned_options.omissions = omissions;
   }
 
   *out_options = cloned_options;

@@ -318,6 +318,12 @@ typedef struct iree_hal_mock_device_t {
   // Most recent profiling session identity passed through the device vtable.
   iree_hal_profile_session_id_t profile_session_id;
 
+  // Data families accepted by profiling begin.
+  iree_hal_device_profiling_data_families_t profiling_data_families;
+
+  // Retained sink of the active profiling session, or NULL.
+  iree_hal_profile_sink_t* profile_sink;
+
   // Immutable device facts captured at creation time.
   iree_hal_device_spec_t* device_spec;
 
@@ -431,6 +437,7 @@ iree_status_t iree_hal_mock_device_create(
   device->assign_topology_info_status_code =
       options->assign_topology_info_status_code;
   device->executable_loading_enabled = options->executable_loading_enabled;
+  device->profiling_data_families = options->profiling_data_families;
   device->memory_backend = options->memory_backend;
   device->lifetime_owner = options->lifetime_owner;
   iree_hal_resource_retain(device->lifetime_owner);
@@ -491,6 +498,7 @@ iree_status_t iree_hal_mock_device_create(
 static void iree_hal_mock_device_destroy(iree_hal_device_t* base_device) {
   iree_hal_mock_device_t* device = iree_hal_mock_device_cast(base_device);
   iree_allocator_t host_allocator = device->host_allocator;
+  iree_hal_profile_sink_release(device->profile_sink);
   iree_hal_device_spec_release(device->device_spec);
   iree_hal_resource_release(device->lifetime_owner);
   iree_allocator_free(host_allocator, device->queue_families);
@@ -660,7 +668,22 @@ static iree_status_t iree_hal_mock_device_profiling_begin(
     iree_hal_profile_session_id_t session_id) {
   iree_hal_mock_device_t* device = iree_hal_mock_device_cast(base_device);
   device->profile_session_id = session_id;
-  return iree_make_status(IREE_STATUS_UNIMPLEMENTED);
+  if (!options->data_families ||
+      (options->data_families & ~device->profiling_data_families)) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED);
+  }
+  if (device->profile_sink) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION);
+  }
+  iree_hal_profile_chunk_metadata_t metadata =
+      iree_hal_profile_chunk_metadata_default();
+  metadata.content_type = IREE_HAL_PROFILE_CONTENT_TYPE_SESSION;
+  metadata.session_id = session_id;
+  IREE_RETURN_IF_ERROR(
+      iree_hal_profile_sink_begin_session(options->sink, &metadata));
+  iree_hal_profile_sink_retain(options->sink);
+  device->profile_sink = options->sink;
+  return iree_ok_status();
 }
 
 static iree_status_t iree_hal_mock_device_profiling_flush(
@@ -670,7 +693,19 @@ static iree_status_t iree_hal_mock_device_profiling_flush(
 
 static iree_status_t iree_hal_mock_device_profiling_end(
     iree_hal_device_t* base_device) {
-  return iree_make_status(IREE_STATUS_UNIMPLEMENTED);
+  iree_hal_mock_device_t* device = iree_hal_mock_device_cast(base_device);
+  if (!device->profile_sink) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED);
+  }
+  iree_hal_profile_chunk_metadata_t metadata =
+      iree_hal_profile_chunk_metadata_default();
+  metadata.content_type = IREE_HAL_PROFILE_CONTENT_TYPE_SESSION;
+  metadata.session_id = device->profile_session_id;
+  iree_status_t status = iree_hal_profile_sink_end_session(
+      device->profile_sink, &metadata, IREE_STATUS_OK);
+  iree_hal_profile_sink_release(device->profile_sink);
+  device->profile_sink = NULL;
+  return status;
 }
 
 iree_hal_profile_session_id_t iree_hal_mock_device_profile_session_id(

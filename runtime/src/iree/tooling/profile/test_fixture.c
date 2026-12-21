@@ -121,6 +121,53 @@ static iree_status_t write_smoke_counters(
   return status;
 }
 
+static iree_status_t write_smoke_collections(
+    const iree_profile_fixture_writer_t* writer) {
+  iree_hal_profile_collection_record_t counters =
+      iree_hal_profile_collection_record_default();
+  counters.data_family = IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
+  counters.counter_set_id = kSmokeCounterSetId;
+  counters.physical_device_ordinal = kSmokePhysicalDevice;
+  counters.flags = IREE_HAL_PROFILE_COLLECTION_FLAG_STABLE_CLOCKS |
+                   IREE_HAL_PROFILE_COLLECTION_FLAG_DETECTS_CONTENTION;
+  counters.state = IREE_HAL_PROFILE_COLLECTION_STATE_COMPLETE;
+  counters.attribution = IREE_HAL_PROFILE_COLLECTION_ATTRIBUTION_DEVICE;
+  counters.selected_count = 1;
+  counters.delivered_count = 1;
+  counters.operation_limit = 3;
+  IREE_RETURN_IF_ERROR(write_profile_chunk(
+      writer, IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS, IREE_SV("counters"),
+      iree_make_const_byte_span(&counters, sizeof(counters))));
+
+  // The second outcome of the counter set replaces the first. The rejected
+  // family shares its chunk.
+  counters.state = IREE_HAL_PROFILE_COLLECTION_STATE_PARTIAL;
+  counters.reasons = IREE_HAL_PROFILE_COLLECTION_REASON_LIMIT |
+                     IREE_HAL_PROFILE_COLLECTION_REASON_RECORDING;
+  counters.selected_count = 9;
+  counters.delivered_count = 3;
+  counters.skipped_count = 5;
+  counters.lost_count = 1;
+  counters.contended_count = 2;
+  const char message[] = "traces need \"native\" queues";
+  iree_hal_profile_collection_record_t traces =
+      iree_hal_profile_collection_record_default();
+  traces.data_family = IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES;
+  traces.state = IREE_HAL_PROFILE_COLLECTION_STATE_OMITTED;
+  traces.reasons = IREE_HAL_PROFILE_COLLECTION_REASON_REJECTED;
+  traces.status_code = IREE_STATUS_UNIMPLEMENTED;
+  traces.message_length = sizeof(message) - 1;
+  traces.record_length += traces.message_length;
+  const iree_const_byte_span_t iovecs[] = {
+      iree_make_const_byte_span(&counters, sizeof(counters)),
+      iree_make_const_byte_span(&traces, sizeof(traces)),
+      iree_make_const_byte_span(message, traces.message_length),
+  };
+  return write_profile_chunk_iovecs(
+      writer, IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS, IREE_SV("collections"),
+      IREE_ARRAYSIZE(iovecs), iovecs);
+}
+
 static iree_status_t write_smoke_session(
     iree_hal_profile_sink_t* sink, iree_hal_profile_session_id_t session_id,
     iree_string_view_t session_name, bool include_dispatch_events,
@@ -597,6 +644,10 @@ static iree_status_t write_smoke_session(
         &writer, IREE_HAL_PROFILE_CONTENT_TYPE_EVENT_RELATIONSHIPS,
         IREE_SV("event-relationships"),
         iree_make_const_byte_span(&relationship, sizeof(relationship)));
+  }
+
+  if (iree_status_is_ok(status)) {
+    status = write_smoke_collections(&writer);
   }
 
   if (iree_status_is_ok(status)) {

@@ -232,6 +232,17 @@ typedef struct iree_hal_profile_counter_set_selection_t {
   const iree_string_view_t* counter_names;
 } iree_hal_profile_counter_set_selection_t;
 
+// A data family the caller wanted and gave up on for one device.
+typedef struct iree_hal_profile_omission_t {
+  // One iree_hal_device_profiling_data_family_bits_t bit that is absent from
+  // the options' |data_families|.
+  iree_hal_device_profiling_data_families_t data_family;
+  // Status code the device rejected the family with.
+  iree_status_code_t status_code;
+  // Borrowed explanation for the profile's reader. May be empty.
+  iree_string_view_t message;
+} iree_hal_profile_omission_t;
+
 // Controls profiling options.
 //
 // All pointer and string-view fields are borrowed and only need to remain valid
@@ -266,11 +277,27 @@ typedef struct iree_hal_device_profiling_options_t {
   // are target-default and best-effort; selections with explicit counter names
   // are strict.
   const iree_hal_profile_counter_set_selection_t* counter_sets;
+
+  // Number of entries in |omissions|.
+  iree_host_size_t omission_count;
+
+  // Borrowed begin-call-only array of families that an earlier begin on this
+  // device rejected and that the caller chose to do without. The session
+  // records each as an OMITTED iree_hal_profile_collection_record_t so readers
+  // of the profile learn what is missing. If |data_families| is empty the
+  // profile receives a finished session holding only these records and the
+  // device stays unprofiled.
+  const iree_hal_profile_omission_t* omissions;
 } iree_hal_device_profiling_options_t;
 
 // Opaque storage backing cloned profiling options.
 typedef struct iree_hal_device_profiling_options_storage_t
     iree_hal_device_profiling_options_storage_t;
+
+// Returns the stable name of one data family bit, such as "dispatch-events", or
+// "unknown" for any other value.
+IREE_API_EXPORT const char* iree_hal_device_profiling_data_family_name(
+    iree_hal_device_profiling_data_families_t data_family);
 
 // Clones |source_options| and all borrowed nested storage into
 // |host_allocator|.

@@ -564,15 +564,20 @@ static iree_status_t iree_hal_replay_device_profiling_begin(
     iree_hal_device_t* base_device,
     const iree_hal_device_profiling_options_t* options,
     iree_hal_profile_session_id_t session_id) {
-  (void)session_id;
   iree_hal_replay_device_t* device = iree_hal_replay_device_cast(base_device);
   iree_hal_replay_pending_record_t pending_record;
   IREE_RETURN_IF_ERROR(iree_hal_replay_device_begin_operation(
       device, IREE_HAL_REPLAY_OPERATION_CODE_DEVICE_PROFILING_BEGIN,
       &pending_record));
+  // The public entry point already verified the options and assigned the
+  // session's identity. Entering it again would give the base device another.
+  const iree_hal_device_vtable_t* base_vtable =
+      (const iree_hal_device_vtable_t*)((const iree_hal_resource_t*)
+                                            device->base_device)
+          ->vtable;
   return iree_hal_replay_device_complete_operation(
       &pending_record,
-      iree_hal_device_profiling_begin(device->base_device, options));
+      base_vtable->profiling_begin(device->base_device, options, session_id));
 }
 
 static iree_status_t iree_hal_replay_device_profiling_flush(

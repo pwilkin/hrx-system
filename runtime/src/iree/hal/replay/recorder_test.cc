@@ -613,6 +613,86 @@ TEST(ReplayRecorderTest, WrapDeviceGroupRecordsOrderedDeviceOperations) {
   EXPECT_EQ(1u, summary.refine_topology_record_count);
 }
 
+// Session identities a profile sink observed, in callback order.
+struct SessionIdSink {
+  // HAL resource header for the sink.
+  iree_hal_resource_t resource;
+  // Identity passed to each begin, write, and end callback.
+  std::vector<iree_hal_profile_session_id_t> session_ids;
+};
+
+static const iree_hal_profile_sink_vtable_t kSessionIdSinkVTable = {
+    .destroy = +[](iree_hal_profile_sink_t* sink) {},
+    .begin_session =
+        +[](iree_hal_profile_sink_t* sink,
+            const iree_hal_profile_chunk_metadata_t* metadata) {
+          reinterpret_cast<SessionIdSink*>(sink)->session_ids.push_back(
+              metadata->session_id);
+          return iree_ok_status();
+        },
+    .write =
+        +[](iree_hal_profile_sink_t* sink,
+            const iree_hal_profile_chunk_metadata_t* metadata,
+            iree_host_size_t iovec_count,
+            const iree_const_byte_span_t* iovecs) {
+          reinterpret_cast<SessionIdSink*>(sink)->session_ids.push_back(
+              metadata->session_id);
+          return iree_ok_status();
+        },
+    .end_session =
+        +[](iree_hal_profile_sink_t* sink,
+            const iree_hal_profile_chunk_metadata_t* metadata,
+            iree_status_code_t session_status_code) {
+          reinterpret_cast<SessionIdSink*>(sink)->session_ids.push_back(
+              metadata->session_id);
+          return iree_ok_status();
+        },
+};
+
+TEST(ReplayRecorderTest, WrappedDeviceKeepsProfileSessionIdentity) {
+  std::vector<uint8_t> storage(16384, 0);
+  iree_hal_replay_recorder_t* recorder = CreateHostAllocationRecorder(&storage);
+
+  iree_hal_mock_device_options_t mock_options;
+  iree_hal_mock_device_options_initialize(&mock_options);
+  mock_options.profiling_data_families =
+      IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
+  iree_hal_device_t* device = nullptr;
+  IREE_ASSERT_OK(iree_hal_mock_device_create(&mock_options,
+                                             iree_allocator_system(), &device));
+  iree_hal_device_group_t* source_group = CreateDeviceGroup(1, &device);
+  iree_hal_device_group_t* wrapped_group = nullptr;
+  IREE_ASSERT_OK(iree_hal_replay_wrap_device_group(
+      recorder, source_group, iree_allocator_system(), &wrapped_group));
+  iree_hal_device_t* wrapped_device =
+      iree_hal_device_group_device_at(wrapped_group, 0);
+
+  SessionIdSink sink = {};
+  iree_hal_resource_initialize(&kSessionIdSinkVTable, &sink.resource);
+  iree_hal_profile_omission_t omission = {};
+  omission.data_family = IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
+  omission.status_code = IREE_STATUS_UNIMPLEMENTED;
+  iree_hal_device_profiling_options_t options = {};
+  options.data_families = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS;
+  options.sink = reinterpret_cast<iree_hal_profile_sink_t*>(&sink);
+  options.omission_count = 1;
+  options.omissions = &omission;
+  IREE_ASSERT_OK(iree_hal_device_profiling_begin(wrapped_device, &options));
+  IREE_ASSERT_OK(iree_hal_device_profiling_end(wrapped_device));
+
+  // One begin, one omission, and one end, all of the same session.
+  const iree_hal_profile_session_id_t session_id =
+      iree_hal_mock_device_profile_session_id(device);
+  EXPECT_EQ(sink.session_ids,
+            std::vector<iree_hal_profile_session_id_t>(3, session_id));
+
+  IREE_ASSERT_OK(iree_hal_replay_recorder_close(recorder));
+  iree_hal_replay_recorder_release(recorder);
+  iree_hal_device_group_release(wrapped_group);
+  iree_hal_device_group_release(source_group);
+  iree_hal_device_release(device);
+}
+
 TEST(ReplayRecorderTest, RecordsExactQueueTransferTransaction) {
   std::vector<uint8_t> storage(65536, 0);
   iree_hal_replay_recorder_t* recorder = CreateHostAllocationRecorder(&storage);
