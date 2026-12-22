@@ -645,14 +645,16 @@ static void iree_hal_amd_gpu_pm4_commit_samples(
   uint8_t* storage = queue->samples->current->memory.contents.data + offset;
   operation->completion.samples = (const void*)storage;
   operation->completion.samples_end = end;
-  const uint32_t capture_count =
-      iree_hal_amd_gpu_profile_capture_count(operation);
-  uint8_t* results =
-      storage + iree_hal_amd_gpu_profile_captures_offset(operation);
-  for (uint32_t i = 0; i < capture_count; ++i) {
-    iree_hal_amd_gpu_pm4_capture_result_reset(
-        queue->sampling,
-        results + (uint64_t)i * queue->sampling->result_length);
+  if (iree_hal_amd_gpu_profile_capture_count(operation)) {
+    uint8_t* results =
+        storage + iree_hal_amd_gpu_profile_captures_offset(operation);
+    uint32_t head_count = 0;
+    const uint64_t* head_offsets =
+        iree_hal_amd_gpu_profile_operation_heads(operation, &head_count);
+    for (uint32_t i = 0; i < head_count; ++i) {
+      iree_hal_amd_gpu_pm4_capture_result_reset(queue->sampling,
+                                                results + head_offsets[i]);
+    }
   }
   iree_hal_amd_gpu_byte_storage_pool_commit(queue->samples, end,
                                             queue->kernel != NULL);
@@ -1006,12 +1008,11 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
       before.execution &= ~IREE_HAL_AMD_GPU_PM4_BARRIER_EXECUTION_COMPUTE;
     }
   }
-  // The start time waits for earlier shaders unless an adjacent packet already
-  // does.
+  // The start time waits for earlier shaders unless a barrier, grid preparation
+  // or the start of the counters already does.
   const bool joined =
-      sampling ||
-      (!prepare_words &&
-       (before.execution & IREE_HAL_AMD_GPU_PM4_BARRIER_EXECUTION_COMPUTE));
+      sampling || prepare_words ||
+      (before.execution & IREE_HAL_AMD_GPU_PM4_BARRIER_EXECUTION_COMPUTE);
   const uint32_t timestamp_words = sample_length ? (joined ? 6 : 8) + 8 : 0;
   const uint32_t body_words =
       wait_words + launch_words + scratch_words +

@@ -28,6 +28,8 @@ static_assert(sizeof(iree_hal_amd_gpu_pm4_capture_header_t) == 32,
 enum {
   // Largest extent one PM4 NOP can cover.
   IREE_HAL_AMD_GPU_PM4_CAPTURE_MAX_SEQUENCE_WORDS = 0x3fff + 2,
+  // Compute flush.
+  IREE_HAL_AMD_GPU_PM4_CAPTURE_JOIN_WORDS = 2,
   // Compute flush, ownership copy, ownership store and token store.
   IREE_HAL_AMD_GPU_PM4_CAPTURE_ACQUIRE_WORDS = 2 + 6 + 6 + 6,
   IREE_HAL_AMD_GPU_PM4_CAPTURE_ACQUIRE_FIXUPS = 4 * 2,
@@ -41,16 +43,9 @@ enum {
   IREE_HAL_AMD_GPU_PM4_CAPTURE_COUNTER_ALIGNMENT = 16,
 };
 
-// Offsets of a counter record, whose header comes first.
+// Offset of the native state in a counter record, whose header comes first.
 static uint32_t iree_hal_amd_gpu_pm4_capture_state_offset(void) {
   return sizeof(iree_hal_amd_gpu_pm4_capture_header_t);
-}
-
-static uint32_t iree_hal_amd_gpu_pm4_capture_sample_offset(
-    const amdf_gpu_counter_layout_t* layout, uint32_t sample) {
-  return iree_hal_amd_gpu_pm4_capture_state_offset() +
-         (uint32_t)iree_host_align(layout->state_byte_length, 16) +
-         sample * layout->sample_byte_length;
 }
 
 // Signatures identify an equal selection across processes and are never zero.
@@ -223,26 +218,26 @@ static iree_status_t iree_hal_amd_gpu_pm4_capture_build_begin(
         builder, AMDF_GPU_TRACE_SEQUENCE_START);
   }
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_capture_add_counters(
-      builder, AMDF_GPU_COUNTER_SEQUENCE_START,
+      builder, AMDF_GPU_COUNTER_SEQUENCE_OPEN,
       iree_hal_amd_gpu_pm4_capture_state_offset()));
   return iree_hal_amd_gpu_pm4_capture_add_counters(
-      builder, AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN,
-      iree_hal_amd_gpu_pm4_capture_sample_offset(&builder->program->counters,
-                                                 0));
+      builder, AMDF_GPU_COUNTER_SEQUENCE_START, 0);
 }
 
-static iree_status_t iree_hal_amd_gpu_pm4_capture_build_end(
+static iree_status_t iree_hal_amd_gpu_pm4_capture_build_sample(
+    iree_hal_amd_gpu_pm4_capture_builder_t* builder) {
+  return iree_hal_amd_gpu_pm4_capture_add_counters(
+      builder, AMDF_GPU_COUNTER_SEQUENCE_SAMPLE, 0);
+}
+
+static iree_status_t iree_hal_amd_gpu_pm4_capture_build_close(
     iree_hal_amd_gpu_pm4_capture_builder_t* builder) {
   if (builder->program->is_trace) {
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_capture_add_trace(
         builder, AMDF_GPU_TRACE_SEQUENCE_STOP));
   } else {
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_capture_add_counters(
-        builder, AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END,
-        iree_hal_amd_gpu_pm4_capture_sample_offset(&builder->program->counters,
-                                                   1)));
-    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_capture_add_counters(
-        builder, AMDF_GPU_COUNTER_SEQUENCE_STOP, 0));
+        builder, AMDF_GPU_COUNTER_SEQUENCE_CLOSE, 0));
   }
   iree_hal_amd_gpu_pm4_capture_add_copy(
       builder, offsetof(iree_hal_amd_gpu_pm4_capture_header_t, final_owner));
@@ -250,6 +245,7 @@ static iree_status_t iree_hal_amd_gpu_pm4_capture_build_end(
   iree_hal_amd_gpu_pm4_emit_write(builder->words + builder->word_count,
                                   builder->ownership_address, 2, free_owner);
   builder->word_count += 6;
+  // The last write is confirmed and with it every posted sample.
   const uint32_t signature_offset =
       builder->program->header_offset +
       offsetof(iree_hal_amd_gpu_pm4_capture_header_t, signature);
@@ -261,75 +257,121 @@ static iree_status_t iree_hal_amd_gpu_pm4_capture_build_end(
   return iree_ok_status();
 }
 
-// Storage of the native packets in one sequence.
+static iree_status_t iree_hal_amd_gpu_pm4_capture_build_end(
+    iree_hal_amd_gpu_pm4_capture_builder_t* builder) {
+  if (!builder->program->is_trace) {
+    iree_hal_amd_gpu_pm4_emit_compute_flush(builder->words);
+    builder->word_count = IREE_HAL_AMD_GPU_PM4_CAPTURE_JOIN_WORDS;
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_capture_add_counters(
+        builder, AMDF_GPU_COUNTER_SEQUENCE_SAMPLE,
+        builder->program->head_length));
+  }
+  return iree_hal_amd_gpu_pm4_capture_build_close(builder);
+}
+
+// Separately encoded sequences of a program.
+enum {
+  IREE_HAL_AMD_GPU_PM4_CAPTURE_BEGIN = 0,
+  IREE_HAL_AMD_GPU_PM4_CAPTURE_END,
+  IREE_HAL_AMD_GPU_PM4_CAPTURE_SAMPLE,
+  IREE_HAL_AMD_GPU_PM4_CAPTURE_CLOSE,
+  IREE_HAL_AMD_GPU_PM4_CAPTURE_SEQUENCE_COUNT,
+};
+
+// Storage of one sequence. A program without the sequence needs none.
 typedef struct iree_hal_amd_gpu_pm4_capture_extent_t {
   uint32_t word_count;
   uint32_t fixup_count;
 } iree_hal_amd_gpu_pm4_capture_extent_t;
 
 // Allocates a program whose fields other than its sequences equal |params| and
-// encodes both sequences.
+// encodes the sequences.
 static iree_status_t iree_hal_amd_gpu_pm4_capture_program_build(
     const iree_hal_amd_gpu_pm4_capture_program_t* params,
-    iree_hal_amd_gpu_pm4_capture_extent_t begin_extent,
-    iree_hal_amd_gpu_pm4_capture_extent_t end_extent,
+    const iree_hal_amd_gpu_pm4_capture_extent_t
+        extents[IREE_HAL_AMD_GPU_PM4_CAPTURE_SEQUENCE_COUNT],
     uint64_t ownership_address,
     iree_hal_amd_gpu_pm4_capture_program_t** out_program) {
-  const uint32_t begin_words =
-      IREE_HAL_AMD_GPU_PM4_CAPTURE_ACQUIRE_WORDS + begin_extent.word_count;
-  const uint32_t begin_fixups =
-      IREE_HAL_AMD_GPU_PM4_CAPTURE_ACQUIRE_FIXUPS + begin_extent.fixup_count;
-  const uint32_t end_words =
-      IREE_HAL_AMD_GPU_PM4_CAPTURE_RELEASE_WORDS + end_extent.word_count;
-  const uint32_t end_fixups =
-      IREE_HAL_AMD_GPU_PM4_CAPTURE_RELEASE_FIXUPS + end_extent.fixup_count;
-  if (iree_max(begin_words, end_words) >
-      IREE_HAL_AMD_GPU_PM4_CAPTURE_MAX_SEQUENCE_WORDS) {
-    return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
-                            "capture selection needs %u packet words but one "
-                            "interval boundary holds %u",
-                            iree_max(begin_words, end_words),
-                            IREE_HAL_AMD_GPU_PM4_CAPTURE_MAX_SEQUENCE_WORDS);
+  uint32_t word_count = 0;
+  uint32_t fixup_count = 0;
+  for (uint32_t i = 0; i < IREE_HAL_AMD_GPU_PM4_CAPTURE_SEQUENCE_COUNT; ++i) {
+    if (extents[i].word_count >
+        IREE_HAL_AMD_GPU_PM4_CAPTURE_MAX_SEQUENCE_WORDS) {
+      return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
+                              "capture selection needs %u packet words but one "
+                              "interval boundary holds %u",
+                              extents[i].word_count,
+                              IREE_HAL_AMD_GPU_PM4_CAPTURE_MAX_SEQUENCE_WORDS);
+    }
+    word_count += extents[i].word_count;
+    fixup_count += extents[i].fixup_count;
   }
   iree_hal_amd_gpu_pm4_capture_program_t* program = NULL;
   iree_host_size_t size = 0, fixups_offset = 0, words_offset = 0;
   IREE_RETURN_IF_ERROR(IREE_STRUCT_LAYOUT(
       sizeof(*program), &size,
-      IREE_STRUCT_FIELD(begin_fixups + end_fixups, amdf_gpu_trace_relocation_t,
+      IREE_STRUCT_FIELD(fixup_count, amdf_gpu_trace_relocation_t,
                         &fixups_offset),
-      IREE_STRUCT_FIELD(begin_words + end_words, uint32_t, &words_offset)));
+      IREE_STRUCT_FIELD(word_count, uint32_t, &words_offset)));
   IREE_RETURN_IF_ERROR(
       iree_allocator_malloc(params->host_allocator, size, (void**)&program));
   *program = *params;
   uint32_t* words = (void*)((uint8_t*)program + words_offset);
   amdf_gpu_trace_relocation_t* fixups =
       (void*)((uint8_t*)program + fixups_offset);
-  iree_hal_amd_gpu_pm4_capture_builder_t begin = {
-      .program = program,
-      .ownership_address = ownership_address,
-      .words = words,
-      .fixups = fixups};
-  iree_hal_amd_gpu_pm4_capture_builder_t end = {
-      .program = program,
-      .ownership_address = ownership_address,
-      .words = words + begin_words,
-      .fixups = fixups + begin_fixups};
-  iree_status_t status = iree_hal_amd_gpu_pm4_capture_build_begin(&begin);
-  if (iree_status_is_ok(status)) {
-    status = iree_hal_amd_gpu_pm4_capture_build_end(&end);
+  iree_status_t (*const build[])(iree_hal_amd_gpu_pm4_capture_builder_t*) = {
+      iree_hal_amd_gpu_pm4_capture_build_begin,
+      iree_hal_amd_gpu_pm4_capture_build_end,
+      iree_hal_amd_gpu_pm4_capture_build_sample,
+      iree_hal_amd_gpu_pm4_capture_build_close,
+  };
+  iree_hal_amd_gpu_pm4_capture_sequence_t
+      sequences[IREE_HAL_AMD_GPU_PM4_CAPTURE_SEQUENCE_COUNT] = {{0}};
+  iree_status_t status = iree_ok_status();
+  for (uint32_t i = 0;
+       i < IREE_ARRAYSIZE(sequences) && iree_status_is_ok(status); ++i) {
+    if (!extents[i].word_count) {
+      continue;
+    }
+    iree_hal_amd_gpu_pm4_capture_builder_t builder = {
+        .program = program,
+        .ownership_address = ownership_address,
+        .words = words,
+        .fixups = fixups};
+    status = build[i](&builder);
+    if (iree_status_is_ok(status)) {
+      IREE_ASSERT_EQ(builder.word_count, extents[i].word_count);
+      IREE_ASSERT_EQ(builder.fixup_count, extents[i].fixup_count);
+      sequences[i] = iree_hal_amd_gpu_pm4_capture_builder_end(&builder);
+      words += extents[i].word_count;
+      fixups += extents[i].fixup_count;
+    }
   }
   if (iree_status_is_ok(status)) {
-    IREE_ASSERT_EQ(begin.word_count, begin_words);
-    IREE_ASSERT_EQ(begin.fixup_count, begin_fixups);
-    IREE_ASSERT_EQ(end.word_count, end_words);
-    IREE_ASSERT_EQ(end.fixup_count, end_fixups);
-    program->begin = iree_hal_amd_gpu_pm4_capture_builder_end(&begin);
-    program->end = iree_hal_amd_gpu_pm4_capture_builder_end(&end);
+    program->begin = sequences[IREE_HAL_AMD_GPU_PM4_CAPTURE_BEGIN];
+    program->end = sequences[IREE_HAL_AMD_GPU_PM4_CAPTURE_END];
+    program->series.sample = sequences[IREE_HAL_AMD_GPU_PM4_CAPTURE_SAMPLE];
+    program->series.close = sequences[IREE_HAL_AMD_GPU_PM4_CAPTURE_CLOSE];
     *out_program = program;
   } else {
     iree_hal_amd_gpu_pm4_capture_program_free(program);
   }
   return status;
+}
+
+// Returns the part of |sequence| from |first| on. No fixup may name an earlier
+// word unless |first| is zero.
+static iree_hal_amd_gpu_pm4_capture_sequence_t
+iree_hal_amd_gpu_pm4_capture_sequence_part(
+    const iree_hal_amd_gpu_pm4_capture_sequence_t* sequence, uint32_t first,
+    uint32_t word_count) {
+  return (iree_hal_amd_gpu_pm4_capture_sequence_t){
+      .words = sequence->words + first,
+      .fixups = sequence->fixups,
+      .word_count = word_count,
+      .fixup_count = first ? 0 : sequence->fixup_count,
+      .skip_header = UINT32_C(0xc0001000) | ((word_count - 2) & 0x3fff) << 16,
+  };
 }
 
 iree_status_t iree_hal_amd_gpu_pm4_capture_program_create(
@@ -338,39 +380,63 @@ iree_status_t iree_hal_amd_gpu_pm4_capture_program_create(
     iree_allocator_t host_allocator,
     iree_hal_amd_gpu_pm4_capture_program_t** out_program) {
   *out_program = NULL;
+  const uint32_t head_length =
+      iree_hal_amd_gpu_pm4_capture_state_offset() +
+      (uint32_t)iree_host_align(layout->state_byte_length,
+                                IREE_HAL_AMD_GPU_PM4_CAPTURE_COUNTER_ALIGNMENT);
   const iree_hal_amd_gpu_pm4_capture_program_t params = {
       .host_allocator = host_allocator,
       .api = api,
       .counters = *layout,
       .signature = iree_hal_amd_gpu_pm4_capture_counter_signature(layout),
       .result_length = (uint32_t)iree_host_align(
-          iree_hal_amd_gpu_pm4_capture_sample_offset(layout, 2),
+          head_length + layout->sample_byte_length,
           IREE_HAL_AMD_GPU_PM4_CAPTURE_COUNTER_ALIGNMENT),
       .result_alignment = IREE_HAL_AMD_GPU_PM4_CAPTURE_COUNTER_ALIGNMENT,
+      .head_length = head_length,
   };
+  // Counter relocations name address pairs, which take two entries each. Only
+  // OPEN and SAMPLE have any.
   const amdf_gpu_counter_sequence_info_t* sequences = layout->sequences;
-  // Counter relocations name address pairs, which take two entries each.
-  const iree_hal_amd_gpu_pm4_capture_extent_t begin = {
-      .word_count =
-          sequences[AMDF_GPU_COUNTER_SEQUENCE_START].word_count +
-          sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN].word_count,
-      .fixup_count =
-          2 *
-          (sequences[AMDF_GPU_COUNTER_SEQUENCE_START].relocation_count +
-           sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN].relocation_count),
+  const amdf_gpu_counter_sequence_info_t open =
+      sequences[AMDF_GPU_COUNTER_SEQUENCE_OPEN];
+  const amdf_gpu_counter_sequence_info_t start =
+      sequences[AMDF_GPU_COUNTER_SEQUENCE_START];
+  const amdf_gpu_counter_sequence_info_t sample =
+      sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE];
+  const amdf_gpu_counter_sequence_info_t close =
+      sequences[AMDF_GPU_COUNTER_SEQUENCE_CLOSE];
+  IREE_ASSERT(!start.relocation_count && !close.relocation_count);
+  const uint32_t open_words =
+      IREE_HAL_AMD_GPU_PM4_CAPTURE_ACQUIRE_WORDS + open.word_count;
+  const uint32_t close_words =
+      close.word_count + IREE_HAL_AMD_GPU_PM4_CAPTURE_RELEASE_WORDS;
+  const iree_hal_amd_gpu_pm4_capture_extent_t extents[] = {
+      [IREE_HAL_AMD_GPU_PM4_CAPTURE_BEGIN] =
+          {open_words + start.word_count,
+           IREE_HAL_AMD_GPU_PM4_CAPTURE_ACQUIRE_FIXUPS +
+               2 * open.relocation_count},
+      [IREE_HAL_AMD_GPU_PM4_CAPTURE_END] =
+          {IREE_HAL_AMD_GPU_PM4_CAPTURE_JOIN_WORDS + sample.word_count +
+               close_words,
+           2 * sample.relocation_count +
+               IREE_HAL_AMD_GPU_PM4_CAPTURE_RELEASE_FIXUPS},
+      [IREE_HAL_AMD_GPU_PM4_CAPTURE_SAMPLE] = {sample.word_count,
+                                               2 * sample.relocation_count},
+      [IREE_HAL_AMD_GPU_PM4_CAPTURE_CLOSE] =
+          {close_words, IREE_HAL_AMD_GPU_PM4_CAPTURE_RELEASE_FIXUPS},
   };
-  const iree_hal_amd_gpu_pm4_capture_extent_t end = {
-      .word_count = sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END].word_count +
-                    sequences[AMDF_GPU_COUNTER_SEQUENCE_STOP].word_count,
-      .fixup_count =
-          2 *
-          (sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END].relocation_count +
-           sequences[AMDF_GPU_COUNTER_SEQUENCE_STOP].relocation_count),
-  };
-  return iree_hal_amd_gpu_pm4_capture_program_build(
-      &params, begin, end,
+  iree_hal_amd_gpu_pm4_capture_program_t* program = NULL;
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_capture_program_build(
+      &params, extents,
       ownership_address + IREE_HAL_AMD_GPU_PM4_CAPTURE_COUNTER_OWNERSHIP_OFFSET,
-      out_program);
+      &program));
+  program->series.open = iree_hal_amd_gpu_pm4_capture_sequence_part(
+      &program->begin, 0, open_words);
+  program->series.start = iree_hal_amd_gpu_pm4_capture_sequence_part(
+      &program->begin, open_words, start.word_count);
+  *out_program = program;
+  return iree_ok_status();
 }
 
 iree_status_t iree_hal_amd_gpu_pm4_capture_program_create_trace(
@@ -401,12 +467,19 @@ iree_status_t iree_hal_amd_gpu_pm4_capture_program_create_trace(
       layout->sequences[AMDF_GPU_TRACE_SEQUENCE_START];
   const amdf_gpu_trace_sequence_info_t stop =
       layout->sequences[AMDF_GPU_TRACE_SEQUENCE_STOP];
+  const iree_hal_amd_gpu_pm4_capture_extent_t
+      extents[IREE_HAL_AMD_GPU_PM4_CAPTURE_SEQUENCE_COUNT] = {
+          [IREE_HAL_AMD_GPU_PM4_CAPTURE_BEGIN] =
+              {IREE_HAL_AMD_GPU_PM4_CAPTURE_ACQUIRE_WORDS + start.word_count,
+               IREE_HAL_AMD_GPU_PM4_CAPTURE_ACQUIRE_FIXUPS +
+                   start.relocation_count},
+          [IREE_HAL_AMD_GPU_PM4_CAPTURE_END] =
+              {stop.word_count + IREE_HAL_AMD_GPU_PM4_CAPTURE_RELEASE_WORDS,
+               stop.relocation_count +
+                   IREE_HAL_AMD_GPU_PM4_CAPTURE_RELEASE_FIXUPS},
+      };
   return iree_hal_amd_gpu_pm4_capture_program_build(
-      &params,
-      (iree_hal_amd_gpu_pm4_capture_extent_t){start.word_count,
-                                              start.relocation_count},
-      (iree_hal_amd_gpu_pm4_capture_extent_t){stop.word_count,
-                                              stop.relocation_count},
+      &params, extents,
       ownership_address + IREE_HAL_AMD_GPU_PM4_CAPTURE_TRACE_OWNERSHIP_OFFSET,
       out_program);
 }
@@ -468,9 +541,8 @@ iree_status_t iree_hal_amd_gpu_pm4_capture_program_decode(
   IREE_RETURN_IF_ERROR(IREE_HAL_AMD_STATUS_FROM_AMDF(
       program->api->counter_layout_decode(
           layout, bytes + iree_hal_amd_gpu_pm4_capture_state_offset(),
-          bytes + iree_hal_amd_gpu_pm4_capture_sample_offset(layout, 0),
-          bytes + iree_hal_amd_gpu_pm4_capture_sample_offset(layout, 1),
-          layout->value_count, out_values, &flags),
+          bytes + program->head_length, layout->value_count, out_values,
+          &flags),
       "counter_layout_decode"));
   if (flags & AMDF_GPU_COUNTER_DECODE_FLAG_UNSYNCHRONIZED) {
     return iree_make_status(

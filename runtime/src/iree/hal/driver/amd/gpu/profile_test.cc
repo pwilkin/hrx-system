@@ -576,15 +576,24 @@ class GpuCounterProfileTest : public GpuProfileTest {
   }
 
   // Retires one execution of a recording with a dispatch for each interval.
+  // The intervals form one series.
   void CompleteRecording(
-      const std::vector<iree_hal_amd_gpu_profile_interval_t>& intervals,
+      std::vector<iree_hal_amd_gpu_profile_interval_t> intervals,
       iree_hal_amd_gpu_profile_operation_t operation) {
     auto record = iree_hal_profile_command_buffer_record_default();
     record.command_buffer_id = 51;
     iree_hal_amd_gpu_profile_commands_t* commands = nullptr;
     IREE_ASSERT_OK(iree_hal_amd_gpu_profile_commands_create(
         &record, iree_allocator_system(), &commands));
+    uint64_t head_offset = 0;
+    IREE_ASSERT_OK(iree_hal_amd_gpu_profile_commands_reserve_head(
+        commands, 8, &head_offset));
     for (size_t i = 0; i < intervals.size(); ++i) {
+      if (!intervals[i].omission) {
+        intervals[i].head_offset = head_offset;
+        intervals[i].sample_offset =
+            iree_hal_amd_gpu_profile_commands_reserve_sample(commands, 8);
+      }
       auto dispatch = Dispatch();
       dispatch.event.flags =
           IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_COMMAND_BUFFER;
@@ -601,8 +610,8 @@ class GpuCounterProfileTest : public GpuProfileTest {
 
   // Host-visible storage of one execution, laid out as a queue would.
   struct Storage {
-    // Timestamp pairs, then results. Holds two of each.
-    alignas(16) uint64_t words[8] = {11, 12, 21, 22, 1, 100, 1, 200};
+    // Two timestamp pairs, then a head and two samples.
+    alignas(16) uint64_t words[7] = {11, 12, 21, 22, 1, 100, 200};
   };
 
   iree_hal_amd_gpu_profile_operation_t Operation(const Storage& storage,
@@ -678,23 +687,30 @@ TEST_F(GpuCounterProfileTest, StorageHoldsEveryResultOrNone) {
   operation.sampled_count = 0;
   EXPECT_EQ(iree_hal_amd_gpu_profile_capture_count(&operation), 0u);
   EXPECT_EQ(iree_hal_amd_gpu_profile_storage_length(&operation, 48), 16u);
-  // An execution writes all of its results even if the session keeps fewer.
+  // An execution writes all of its samples even if the session keeps fewer.
   auto record = iree_hal_profile_command_buffer_record_default();
   IREE_ASSERT_OK(iree_hal_amd_gpu_profile_commands_create(
       &record, iree_allocator_system(), &operation.commands));
+  uint64_t head_offset = UINT64_MAX;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_commands_reserve_head(
+      operation.commands, 32, &head_offset));
+  EXPECT_EQ(head_offset, 0u);
   for (uint32_t i = 0; i < 3; ++i) {
-    const iree_hal_amd_gpu_profile_interval_t interval = {
-        .index = i,
-        .omission = i == 2 ? IREE_HAL_PROFILE_COLLECTION_REASON_LIMIT
-                           : IREE_HAL_PROFILE_COLLECTION_REASON_NONE,
-    };
+    iree_hal_amd_gpu_profile_interval_t interval = {.index = i};
+    if (i == 2) {
+      interval.omission = IREE_HAL_PROFILE_COLLECTION_REASON_LIMIT;
+    } else {
+      interval.sample_offset = iree_hal_amd_gpu_profile_commands_reserve_sample(
+          operation.commands, 16);
+      EXPECT_EQ(interval.sample_offset, 32 + 16 * i);
+    }
     IREE_EXPECT_OK(iree_hal_amd_gpu_profile_commands_append(
         operation.commands, Dispatch(), interval));
   }
   operation.completion.count = 3;
   operation.sampled_count = 1;
   EXPECT_EQ(iree_hal_amd_gpu_profile_capture_count(&operation), 2u);
-  EXPECT_EQ(iree_hal_amd_gpu_profile_storage_length(&operation, 48), 144u);
+  EXPECT_EQ(iree_hal_amd_gpu_profile_storage_length(&operation, 48), 112u);
   iree_hal_amd_gpu_profile_commands_release(operation.commands);
 }
 

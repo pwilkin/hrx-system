@@ -98,7 +98,9 @@ bool iree_hal_counter_profile_selects(const iree_hal_counter_profile_t* profile,
 uint32_t iree_hal_counter_profile_reserve(iree_hal_counter_profile_t* profile,
                                           uint32_t count);
 
-// Decodes |result| and keeps it as the sample of one retired dispatch.
+// Decodes a result and keeps it as the sample of one retired dispatch. |head|
+// and |rest| are its two consecutive parts, so that intervals can share the
+// first one. |rest| is empty when |head| holds the whole result.
 //
 // |sample| supplies the attribution fields and flags; identity, layout and the
 // physical device are filled in. The dispatch counts as lost when the result is
@@ -107,7 +109,7 @@ uint32_t iree_hal_counter_profile_reserve(iree_hal_counter_profile_t* profile,
 void iree_hal_counter_profile_deliver(
     iree_hal_counter_profile_t* profile,
     const iree_hal_profile_counter_sample_record_t* sample,
-    iree_const_byte_span_t result);
+    iree_const_byte_span_t head, iree_const_byte_span_t rest);
 
 // Accounts |count| retired dispatches that ran without being measured.
 void iree_hal_counter_profile_skip(

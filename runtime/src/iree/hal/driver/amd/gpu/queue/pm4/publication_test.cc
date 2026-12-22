@@ -764,6 +764,11 @@ const amdf_gpu_profiling_api_t* NopCounterApi() {
       out_relocations[0] = {2, 0};
       return AMDF_STATUS_OK;
     };
+    value.counter_layout_decode =
+        [](const amdf_gpu_counter_layout_t*, const void*, const void*, uint32_t,
+           uint64_t*, amdf_gpu_counter_decode_flags_t*) -> amdf_status_t {
+      return AMDF_STATUS_OK;
+    };
     return value;
   }();
   return &api;
@@ -787,7 +792,8 @@ TEST_P(PublicationTest, CounterIntervalEnclosesTheDispatchAndItsTimes) {
   for (auto& sequence : counters.sequences) {
     sequence = {4, 1};
   }
-  counters.sequences[AMDF_GPU_COUNTER_SEQUENCE_STOP].relocation_count = 0;
+  counters.sequences[AMDF_GPU_COUNTER_SEQUENCE_START].relocation_count = 0;
+  counters.sequences[AMDF_GPU_COUNTER_SEQUENCE_CLOSE].relocation_count = 0;
   iree_hal_amd_gpu_pm4_capture_program_t* program = nullptr;
   IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_create(
       NopCounterApi(), &counters, 0x90000, iree_allocator_system(), &program));
@@ -854,15 +860,14 @@ TEST_P(PublicationTest, CounterIntervalEnclosesTheDispatchAndItsTimes) {
     }
     const uint64_t state = result + 32;
     if (i < 2) {
-      EXPECT_EQ(events,
-                (std::vector<std::pair<uint32_t, uint64_t>>{
-                    {AMDF_GPU_COUNTER_SEQUENCE_START, state},
-                    {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN, state + 16},
-                    {kClock, address},
-                    {kLaunch, 0},
-                    {kClock, address + 8},
-                    {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END, state + 32},
-                    {AMDF_GPU_COUNTER_SEQUENCE_STOP, 0}}));
+      EXPECT_EQ(events, (std::vector<std::pair<uint32_t, uint64_t>>{
+                            {AMDF_GPU_COUNTER_SEQUENCE_OPEN, state},
+                            {AMDF_GPU_COUNTER_SEQUENCE_START, 0},
+                            {kClock, address},
+                            {kLaunch, 0},
+                            {kClock, address + 8},
+                            {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE, state + 16},
+                            {AMDF_GPU_COUNTER_SEQUENCE_CLOSE, 0}}));
       EXPECT_EQ(storage.end, begin + program->result_length +
                                  sizeof(iree_hal_amd_gpu_profile_sample_t));
       uint64_t value = 0;
@@ -882,6 +887,109 @@ TEST_P(PublicationTest, CounterIntervalEnclosesTheDispatchAndItsTimes) {
               storage.end);
   }
   IREE_EXPECT_OK(iree_hal_amd_gpu_profile_end(queue_.profile));
+  iree_hal_amd_gpu_pm4_capture_program_free(program);
+}
+
+// Storage is reused, so an execution that never closes a series must not leave
+// the previous signature in its head.
+TEST_P(PublicationTest, ExecutionResetsTheHeadOfEverySeries) {
+  amdf_gpu_counter_layout_t counters = {};
+  counters.value_count = 1;
+  counters.state_byte_length = 16;
+  counters.sample_byte_length = 16;
+  counters.address_alignment = 8;
+  for (auto& sequence : counters.sequences) {
+    sequence = {4, 0};
+  }
+  iree_hal_amd_gpu_pm4_capture_program_t* program = nullptr;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_create(
+      NopCounterApi(), &counters, 0x90000, iree_allocator_system(), &program));
+  queue_.sampling = program;
+  iree::hal::cts::TestProfileSink sink;
+  iree::hal::cts::TestProfileSinkInitialize(&sink);
+  const iree_hal_device_profiling_options_t options = {
+      .data_families = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS,
+      .sink = iree::hal::cts::TestProfileSinkAsBase(&sink),
+  };
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_begin(
+      &options, 1, 1, 0, /*counters=*/nullptr, /*traces=*/nullptr,
+      iree_allocator_system(), &queue_.profile));
+
+  // Three dispatches in two series.
+  auto record = iree_hal_profile_command_buffer_record_default();
+  iree_hal_amd_gpu_profile_commands_t* commands = nullptr;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_commands_create(
+      &record, iree_allocator_system(), &commands));
+  std::array<iree_hal_amd_gpu_profile_interval_t, 3> intervals = {};
+  for (uint32_t i = 0; i < intervals.size(); ++i) {
+    intervals[i].index = i;
+    if (i == 1) {
+      intervals[i].head_offset = intervals[0].head_offset;
+    } else {
+      IREE_ASSERT_OK(iree_hal_amd_gpu_profile_commands_reserve_head(
+          commands, program->head_length, &intervals[i].head_offset));
+    }
+    intervals[i].sample_offset =
+        iree_hal_amd_gpu_profile_commands_reserve_sample(
+            commands, program->result_length - program->head_length);
+    IREE_ASSERT_OK(iree_hal_amd_gpu_profile_commands_append(
+        commands, {.event = iree_hal_profile_dispatch_event_default()},
+        intervals[i]));
+  }
+
+  alignas(16) std::array<uint32_t, 128> results;
+  results.fill(program->signature);
+  iree_hal_amd_gpu_byte_storage_t storage = {};
+  storage.memory.contents =
+      iree_make_byte_span(results.data(), sizeof(results));
+  storage.address = 0x80000;
+  storage.capacity = sizeof(results);
+  iree_hal_amd_gpu_byte_storage_pool_t samples = {.current = &storage};
+  queue_.samples = &samples;
+
+  iree_hal_command_buffer_t* recording = nullptr;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_command_buffer_create(
+      &family_, &programs_, IREE_HAL_COMMAND_BUFFER_MODE_ONE_SHOT,
+      IREE_HAL_COMMAND_CATEGORY_ANY, 0, 65536, 0, &queue_.options.barriers,
+      /*counters=*/nullptr, iree_allocator_system(), &recording));
+  IREE_ASSERT_OK(iree_hal_command_buffer_begin(recording));
+  IREE_ASSERT_OK(iree_hal_command_buffer_end(recording));
+  iree_hal_amd_gpu_pm4_submission_t* submission = nullptr;
+  IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_submission_create_execute(
+      &queue_.captures, true, {}, {}, recording, {}, &queue_.options.barriers,
+      0, &submission));
+  iree_hal_command_buffer_release(recording);
+  iree_hal_amd_gpu_profile_operation_t* operation =
+      iree_hal_amd_gpu_pm4_submission_profile(submission);
+  iree_hal_amd_gpu_profile_operation_initialize(
+      queue_.profile, 0, IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_EXECUTE, 0, 0, 1,
+      operation);
+  operation->commands = commands;
+  operation->completion.count = intervals.size();
+  operation->completion.sample_stride =
+      sizeof(iree_hal_amd_gpu_profile_sample_t);
+  operation->sampled_count = intervals.size();
+  ASSERT_EQ(iree_hal_amd_gpu_pm4_publish_execute(&queue_, submission, 0),
+            IREE_HAL_AMD_GPU_PM4_PUBLICATION_FINISHED);
+
+  const uint8_t* bytes =
+      storage.memory.contents.data +
+      intervals.size() * sizeof(iree_hal_amd_gpu_profile_sample_t);
+  EXPECT_EQ(storage.end,
+            intervals.size() * sizeof(iree_hal_amd_gpu_profile_sample_t) +
+                2 * program->head_length +
+                3 * (program->result_length - program->head_length));
+  for (const auto& interval : intervals) {
+    uint64_t value = 0;
+    bool contended = false;
+    IREE_EXPECT_STATUS_IS(
+        IREE_STATUS_DATA_LOSS,
+        iree_hal_amd_gpu_pm4_capture_program_decode(
+            program, bytes + interval.head_offset, &value, &contended));
+  }
+  Retire(0);
+  IREE_EXPECT_OK(iree_hal_amd_gpu_profile_end(queue_.profile));
+  iree_hal_amd_gpu_profile_commands_release(commands);
   iree_hal_amd_gpu_pm4_capture_program_free(program);
 }
 

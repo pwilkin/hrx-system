@@ -291,8 +291,9 @@ class CounterProfileTest : public ::testing::Test {
     sample.submission_id = submission_id;
     iree_hal_counter_profile_deliver(
         profile_, &sample,
-        iree_make_const_byte_span(values.data(),
-                                  values.size() * sizeof(uint64_t)));
+        iree_make_const_byte_span(values.data(), sizeof(uint64_t)),
+        iree_make_const_byte_span(values.data() + 1,
+                                  (values.size() - 1) * sizeof(uint64_t)));
   }
 
   iree_status_t Flush(uint64_t end_position) {

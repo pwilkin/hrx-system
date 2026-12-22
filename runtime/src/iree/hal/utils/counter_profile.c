@@ -64,6 +64,8 @@ struct iree_hal_counter_profile_t {
   uint64_t remaining_count;
   // Dispatches accounted so far.
   iree_hal_profile_collection_outcome_t outcome;
+  // Joins the parts of one result for decoding, in trailing storage.
+  uint8_t* result;
   // Kept samples: a sample record followed by its values.
   iree_hal_profile_event_ring_t samples;
 };
@@ -250,17 +252,17 @@ static iree_status_t iree_hal_counter_profile_allocate(
   const uint64_t limit = options->counter_samples.max_sample_count
                              ? options->counter_samples.max_sample_count
                              : IREE_HAL_COUNTER_PROFILE_DEFAULT_LIMIT;
-  const iree_host_size_t value_count =
-      iree_hal_capture_set_info(capture_set)->value_count;
+  const iree_hal_capture_set_info_t* set_info =
+      iree_hal_capture_set_info(capture_set);
   iree_host_size_t values_size = 0;
   iree_host_size_t record_size = 0;
-  if (IREE_UNLIKELY(
-          !iree_host_size_checked_mul(
-              value_count, sizeof(iree_hal_capture_value_t), &values_size) ||
-          !iree_host_size_checked_add(
-              sizeof(iree_hal_profile_counter_sample_record_t), values_size,
-              &record_size) ||
-          record_size > UINT32_MAX)) {
+  if (IREE_UNLIKELY(!iree_host_size_checked_mul(
+                        set_info->value_count, sizeof(iree_hal_capture_value_t),
+                        &values_size) ||
+                    !iree_host_size_checked_add(
+                        sizeof(iree_hal_profile_counter_sample_record_t),
+                        values_size, &record_size) ||
+                    record_size > UINT32_MAX)) {
     return iree_make_status(IREE_STATUS_OUT_OF_RANGE,
                             "counter sample record overflows");
   }
@@ -275,12 +277,15 @@ static iree_status_t iree_hal_counter_profile_allocate(
 
   iree_host_size_t total_size = 0;
   iree_host_size_t counters_offset = 0;
+  iree_host_size_t result_offset = 0;
   iree_host_size_t samples_offset = 0;
   iree_host_size_t strings_offset = 0;
   IREE_RETURN_IF_ERROR(IREE_STRUCT_LAYOUT(
       sizeof(iree_hal_counter_profile_t), &total_size,
       IREE_STRUCT_FIELD(counter_count, iree_hal_counter_profile_counter_t,
                         &counters_offset),
+      IREE_STRUCT_FIELD_ALIGNED(set_info->result_length, uint8_t,
+                                iree_max_align_t, &result_offset),
       IREE_STRUCT_ARRAY_FIELD_ALIGNED(capacity, record_size, uint8_t, 8,
                                       &samples_offset),
       IREE_STRUCT_FIELD(set_name.size + message.size + pattern.size, char,
@@ -332,6 +337,7 @@ static iree_status_t iree_hal_counter_profile_allocate(
 
   iree_slim_mutex_initialize(&profile->mutex);
   profile->remaining_count = limit;
+  profile->result = (uint8_t*)profile + result_offset;
   iree_hal_profile_event_ring_initialize((uint8_t*)profile + samples_offset,
                                          record_size, capacity,
                                          &profile->samples);
@@ -463,9 +469,11 @@ uint32_t iree_hal_counter_profile_reserve(iree_hal_counter_profile_t* profile,
 void iree_hal_counter_profile_deliver(
     iree_hal_counter_profile_t* profile,
     const iree_hal_profile_counter_sample_record_t* sample,
-    iree_const_byte_span_t result) {
-  const iree_host_size_t value_count =
-      iree_hal_capture_set_info(profile->capture_set)->value_count;
+    iree_const_byte_span_t head, iree_const_byte_span_t rest) {
+  const iree_hal_capture_set_info_t* set_info =
+      iree_hal_capture_set_info(profile->capture_set);
+  const iree_host_size_t value_count = set_info->value_count;
+  IREE_ASSERT_EQ(head.data_length + rest.data_length, set_info->result_length);
   iree_hal_profile_collection_outcome_t* outcome = &profile->outcome;
   iree_slim_mutex_lock(&profile->mutex);
   iree_hal_profile_event_ring_t* samples = &profile->samples;
@@ -476,14 +484,17 @@ void iree_hal_counter_profile_deliver(
     iree_slim_mutex_unlock(&profile->mutex);
     return;
   }
+  memcpy(profile->result, head.data, head.data_length);
+  memcpy(profile->result + head.data_length, rest.data, rest.data_length);
   // Decode into the next free slot and publish it only when it is complete.
   iree_hal_profile_counter_sample_record_t* record =
       iree_hal_profile_event_ring_record_at(samples, samples->write_position);
   iree_hal_capture_result_flags_t result_flags =
       IREE_HAL_CAPTURE_RESULT_FLAG_NONE;
   iree_status_t status = iree_hal_capture_set_decode(
-      profile->capture_set, result, value_count,
-      (iree_hal_capture_value_t*)(record + 1), &result_flags);
+      profile->capture_set,
+      iree_make_const_byte_span(profile->result, set_info->result_length),
+      value_count, (iree_hal_capture_value_t*)(record + 1), &result_flags);
   if (iree_status_is_ok(status)) {
     uint64_t position = 0;
     uint64_t sample_id = 0;

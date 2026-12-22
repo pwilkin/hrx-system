@@ -51,8 +51,8 @@ amdf_status_t AMDF_CALL amdf_gpu_counter_layout_query_relocations(
 
 amdf_status_t AMDF_CALL amdf_gpu_counter_layout_decode(
     const amdf_gpu_counter_layout_t* layout, const void* state,
-    const void* begin_sample, const void* end_sample, uint32_t value_capacity,
-    uint64_t* out_values, amdf_gpu_counter_decode_flags_t* out_flags);
+    const void* sample, uint32_t value_capacity, uint64_t* out_values,
+    amdf_gpu_counter_decode_flags_t* out_flags);
 
 #ifdef __cplusplus
 }  // extern "C"

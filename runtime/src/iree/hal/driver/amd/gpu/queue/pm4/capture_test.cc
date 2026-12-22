@@ -52,19 +52,13 @@ QueryRelocations(const amdf_gpu_counter_layout_t* layout,
   return AMDF_STATUS_OK;
 }
 
-// Differences of 64-bit samples; the state record's first word is the flag.
+// Values are 64-bit words; the state record's first word is the flag.
 amdf_status_t AMDF_CALL Decode(const amdf_gpu_counter_layout_t* layout,
-                               const void* state, const void* begin_sample,
-                               const void* end_sample, uint32_t value_capacity,
-                               uint64_t* out_values,
+                               const void* state, const void* sample,
+                               uint32_t value_capacity, uint64_t* out_values,
                                amdf_gpu_counter_decode_flags_t* out_flags) {
   EXPECT_GE(value_capacity, layout->value_count);
-  for (uint32_t i = 0; i < layout->value_count; ++i) {
-    uint64_t begin = 0, end = 0;
-    memcpy(&begin, (const uint8_t*)begin_sample + 8 * i, 8);
-    memcpy(&end, (const uint8_t*)end_sample + 8 * i, 8);
-    out_values[i] = end - begin;
-  }
+  memcpy(out_values, sample, layout->value_count * sizeof(*out_values));
   memcpy(out_flags, state, sizeof(*out_flags));
   return AMDF_STATUS_OK;
 }
@@ -131,7 +125,7 @@ class Memory {
       } else if (opcode == 0x37) {
         memcpy(Word(words + 2), words + 4, (count - 4) * 4);
       } else {
-        // The leading compute flush has no memory effect.
+        // A compute flush has no memory effect.
         EXPECT_EQ(opcode, 0x46u);
       }
       words += count;
@@ -169,10 +163,10 @@ class CaptureTest : public ::testing::Test {
     layout_.address_alignment = 8;
     layout_.counters[0].id = AMDF_GPU_COUNTER_ID_SQG_WAVES;
     layout_.counters[0].value_count = 3;
-    layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_START] = {9, 2};
-    layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN] = {12, 3};
-    layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END] = {12, 3};
-    layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_STOP] = {5, 0};
+    layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_OPEN] = {9, 2};
+    layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_START] = {4, 0};
+    layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE] = {12, 3};
+    layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_CLOSE] = {5, 0};
     IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_capture_program_create(
         &api_, &layout_, kOwnershipAddress, iree_allocator_system(),
         &program_));
@@ -195,16 +189,29 @@ class CaptureTest : public ::testing::Test {
   void Begin() {
     const std::vector<uint32_t> words = Emit(program_->begin);
     Memory(&ownership_, kResultAddress, &record_)
-        .Execute(words.data(), words.data() + words.size() - 21);
+        .Execute(words.data(), words.data() + words.size() - 13);
   }
 
   void End() {
     const std::vector<uint32_t> words = Emit(program_->end);
     Memory(&ownership_, kResultAddress, &record_)
-        .Execute(words.data() + 17, words.data() + words.size());
+        .Execute(words.data() + 19, words.data() + words.size());
   }
 
   uint8_t* Bytes(uint32_t offset) { return (uint8_t*)record_.data() + offset; }
+
+  // Checks one native sequence and the addresses it writes to.
+  static void ExpectNative(const uint32_t* words,
+                           amdf_gpu_counter_sequence_t sequence,
+                           uint32_t word_count, uint32_t pair_count,
+                           uint64_t address) {
+    EXPECT_EQ(words[0], Marker(sequence, 0));
+    EXPECT_EQ(words[word_count - 1], Marker(sequence, word_count - 1));
+    for (uint32_t i = 0; i < pair_count; ++i) {
+      EXPECT_EQ(words[1 + 3 * i], (uint32_t)(address + 8 * i));
+      EXPECT_EQ(words[2 + 3 * i], (uint32_t)((address + 8 * i) >> 32));
+    }
+  }
 
   // Native table with recognizable sequences.
   amdf_gpu_profiling_api_t api_ = {};
@@ -220,38 +227,56 @@ class CaptureTest : public ::testing::Test {
 };
 
 TEST_F(CaptureTest, NativeSequencesFollowTheRecordAddress) {
-  // Header 32, state 12 rounded to 16, then two samples of 24.
-  EXPECT_EQ(program_->result_length, 96u);
+  // Header 32, state 12 rounded to 16, then a sample of 24 rounded to 32.
+  EXPECT_EQ(program_->head_length, 48u);
+  EXPECT_EQ(program_->result_length, 80u);
   const std::vector<uint32_t> begin = Emit(program_->begin);
   const std::vector<uint32_t> end = Emit(program_->end);
-  const auto expect_native =
-      [](const uint32_t* words, amdf_gpu_counter_sequence_t sequence,
-         uint32_t word_count, uint32_t pair_count, uint64_t address) {
-        EXPECT_EQ(words[0], Marker(sequence, 0));
-        EXPECT_EQ(words[word_count - 1], Marker(sequence, word_count - 1));
-        for (uint32_t i = 0; i < pair_count; ++i) {
-          EXPECT_EQ(words[1 + 3 * i], (uint32_t)(address + 8 * i));
-          EXPECT_EQ(words[2 + 3 * i], (uint32_t)((address + 8 * i) >> 32));
-        }
-      };
-  expect_native(begin.data() + begin.size() - 21,
-                AMDF_GPU_COUNTER_SEQUENCE_START, 9, 2, kResultAddress + 32);
-  expect_native(begin.data() + begin.size() - 12,
-                AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN, 12, 3,
-                kResultAddress + 48);
-  expect_native(end.data(), AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END, 12, 3,
-                kResultAddress + 72);
-  expect_native(end.data() + 12, AMDF_GPU_COUNTER_SEQUENCE_STOP, 5, 0, 0);
+  ExpectNative(begin.data() + begin.size() - 13, AMDF_GPU_COUNTER_SEQUENCE_OPEN,
+               9, 2, kResultAddress + 32);
+  ExpectNative(begin.data() + begin.size() - 4, AMDF_GPU_COUNTER_SEQUENCE_START,
+               4, 0, 0);
+  // The interval waits for its work before the sample.
+  EXPECT_EQ((end[0] >> 8) & 0xff, 0x46u);
+  ExpectNative(end.data() + 2, AMDF_GPU_COUNTER_SEQUENCE_SAMPLE, 12, 3,
+               kResultAddress + 48);
+  ExpectNative(end.data() + 14, AMDF_GPU_COUNTER_SEQUENCE_CLOSE, 5, 0, 0);
+}
+
+// The parts of a series are those of one interval, except that a sample goes to
+// an address of its own and does not wait.
+TEST_F(CaptureTest, SeriesSplitsTheInterval) {
+  std::vector<uint32_t> begin = Emit(program_->series.open);
+  const std::vector<uint32_t> start = Emit(program_->series.start);
+  begin.insert(begin.end(), start.begin(), start.end());
+  EXPECT_EQ(begin, Emit(program_->begin));
+  EXPECT_EQ(program_->series.start.fixup_count, 0u);
+
+  const std::vector<uint32_t> sample = Emit(program_->series.sample);
+  ASSERT_EQ(sample.size(), 12u);
+  ExpectNative(sample.data(), AMDF_GPU_COUNTER_SEQUENCE_SAMPLE, 12, 3,
+               kResultAddress);
+
+  const std::vector<uint32_t> close = Emit(program_->series.close);
+  const std::vector<uint32_t> end = Emit(program_->end);
+  EXPECT_EQ(close, std::vector<uint32_t>(end.begin() + 14, end.end()));
 }
 
 TEST_F(CaptureTest, SkipHeaderCoversEveryWord) {
-  for (const auto* sequence : {&program_->begin, &program_->end}) {
+  for (const auto* sequence :
+       {&program_->begin, &program_->end, &program_->series.open,
+        &program_->series.start, &program_->series.sample,
+        &program_->series.close}) {
     EXPECT_EQ(sequence->skip_header >> 30, 3u);
     EXPECT_EQ((sequence->skip_header >> 8) & 0xff, 0x10u);
     EXPECT_EQ(((sequence->skip_header >> 16) & 0x3fff) + 2,
               sequence->word_count);
     // The first word selects between both headers and is never relocated.
-    EXPECT_GT(sequence->fixups[0].word_offset, 0u);
+    if (sequence->fixup_count) {
+      EXPECT_GT(sequence->fixups[0].word_offset, 0u);
+      EXPECT_LT(sequence->fixups[sequence->fixup_count - 1].word_offset,
+                sequence->word_count);
+    }
     EXPECT_TRUE(std::is_sorted(sequence->fixups,
                                sequence->fixups + sequence->fixup_count,
                                [](const auto& a, const auto& b) {
@@ -263,8 +288,8 @@ TEST_F(CaptureTest, SkipHeaderCoversEveryWord) {
 TEST_F(CaptureTest, ExclusiveIntervalDecodes) {
   Begin();
   EXPECT_EQ(ownership_[0], kResultAddress);
-  const uint64_t samples[] = {5, 6, 7, 15, 26, 37};
-  memcpy(Bytes(48), samples, sizeof(samples));
+  const uint64_t sample[] = {10, 20, 30};
+  memcpy(Bytes(48), sample, sizeof(sample));
   End();
   EXPECT_EQ(ownership_[0], 0u);
   uint64_t values[3] = {};
@@ -347,7 +372,7 @@ TEST_F(CaptureTest, IncompleteOrForeignResultIsDataLoss) {
 }
 
 TEST_F(CaptureTest, RejectsSequencesBeyondOneNop) {
-  layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END].word_count = 0x4000;
+  layout_.sequences[AMDF_GPU_COUNTER_SEQUENCE_SAMPLE].word_count = 0x4000;
   iree_hal_amd_gpu_pm4_capture_program_t* other = nullptr;
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_RESOURCE_EXHAUSTED,

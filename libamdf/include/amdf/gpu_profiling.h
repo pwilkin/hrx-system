@@ -160,27 +160,30 @@ typedef struct amdf_gpu_counter_processor_t {
 
 /// Native command sequences of one counter layout.
 ///
-/// Counting an interval takes START, SAMPLE_BEGIN, the measured commands,
-/// SAMPLE_END and STOP, in that order on one PM4 queue. Between START and STOP
-/// a caller may place several disjoint SAMPLE_BEGIN/SAMPLE_END pairs, each with
-/// its own two samples. The caller places the sequences, and with them chooses
-/// which work an interval covers.
+/// A series of intervals takes OPEN once, then START, the measured commands and
+/// SAMPLE for each interval, and CLOSE once, in that order on one PM4 queue.
+/// Every interval has its own sample. Commands between a SAMPLE and the next
+/// START are not measured. The caller places the sequences, and with them
+/// chooses which work an interval covers.
+///
+/// No sequence waits for compute work. The caller waits for the queue's earlier
+/// compute work, for example with CS_PARTIAL_FLUSH, before OPEN, START and
+/// SAMPLE. The sequences post their memory writes: a later confirmed write on
+/// the same queue has to complete before anything makes the records visible to
+/// a reader or announces them.
 typedef uint32_t amdf_gpu_counter_sequence_t;
 enum amdf_gpu_counter_sequence_e {
-  /// Waits for earlier compute work on this queue, records the counter
-  /// registers another collector may have left, programs the selection, enables
-  /// counting for this queue and starts every counter from zero. The address is
-  /// the state record.
-  AMDF_GPU_COUNTER_SEQUENCE_START = 0,
-  /// Waits for earlier compute work, latches the running counters and copies
-  /// them. The address is the beginning sample.
-  AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN = 1,
-  /// Waits for the measured compute work, latches the counters and copies
-  /// them. The address is the ending sample.
-  AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END = 2,
+  /// Records the counter registers another collector may have left, programs
+  /// this selection and enables counting for this queue. The address is the
+  /// state record.
+  AMDF_GPU_COUNTER_SEQUENCE_OPEN = 0,
+  /// Starts every counter from zero. The address is ignored.
+  AMDF_GPU_COUNTER_SEQUENCE_START = 1,
+  /// Latches the running counters and copies them. The address is the sample.
+  AMDF_GPU_COUNTER_SEQUENCE_SAMPLE = 2,
   /// Stops counting, clears this queue's enable and returns every register the
   /// layout programmed to its reset default. The address is ignored.
-  AMDF_GPU_COUNTER_SEQUENCE_STOP = 3,
+  AMDF_GPU_COUNTER_SEQUENCE_CLOSE = 3,
   /// Number of sequences.
   AMDF_GPU_COUNTER_SEQUENCE_COUNT = 4,
 };
@@ -223,7 +226,7 @@ typedef struct amdf_gpu_counter_layout_t {
   uint32_t counter_count;
   /// Values decoded from one interval, over all counters and instances.
   uint32_t value_count;
-  /// Bytes of the state record START writes.
+  /// Bytes of the state record OPEN writes.
   uint32_t state_byte_length;
   /// Bytes of one sample.
   uint32_t sample_byte_length;
@@ -248,7 +251,7 @@ typedef struct amdf_gpu_counter_layout_t {
 /// Observations about one decoded interval.
 typedef uint32_t amdf_gpu_counter_decode_flags_t;
 enum amdf_gpu_counter_decode_flag_bits_e {
-  /// The counter registers were not at their reset defaults when START ran.
+  /// The counter registers were not at their reset defaults when OPEN ran.
   /// Another collector was active or left them programmed. The values can
   /// include its reprogramming and do not establish this selection's counts.
   AMDF_GPU_COUNTER_DECODE_FLAG_FOREIGN_STATE = 1u << 0,
@@ -505,19 +508,18 @@ typedef struct amdf_gpu_profiling_api_t {
       amdf_gpu_counter_sequence_t sequence, uint32_t capacity,
       amdf_gpu_counter_relocation_t* out_relocations);
 
-  /// Converts one interval's retired samples to event counts.
+  /// Converts the retired sample of one interval to event counts.
   ///
-  /// `begin_sample` and `end_sample` are host views of the two samples, made
-  /// visible by the caller after SAMPLE_END retired. `state` is the record of
-  /// the START that preceded them, or `NULL` to skip that check. `out_values`
-  /// receives the layout's `value_count` differences and `out_flags` the
-  /// observations about the interval. The function cannot tell whether a sample
-  /// was written; the caller tracks completion. Inputs need DWORD alignment.
-  /// Thread-safe; enters no driver.
+  /// `sample` is a host view of the sample, made visible by the caller after
+  /// SAMPLE retired. `state` is the record of the OPEN that preceded it, or
+  /// `NULL` to skip that check. `out_values` receives the layout's
+  /// `value_count` counts and `out_flags` the observations about the interval.
+  /// The function cannot tell whether a sample was written; the caller tracks
+  /// completion. Inputs need DWORD alignment. Thread-safe; enters no driver.
   amdf_status_t(AMDF_CALL* counter_layout_decode)(
       const amdf_gpu_counter_layout_t* layout, const void* state,
-      const void* begin_sample, const void* end_sample, uint32_t value_capacity,
-      uint64_t* out_values, amdf_gpu_counter_decode_flags_t* out_flags);
+      const void* sample, uint32_t value_capacity, uint64_t* out_values,
+      amdf_gpu_counter_decode_flags_t* out_flags);
 
   /// Requests the device's standard stable clocks for profiling.
   ///

@@ -83,11 +83,14 @@ registers select and read them, and which commands sample them in order. It
 creates no session and allocates no result storage. The caller selects the
 interval by placing the four sequences around its own commands.
 
-START and STOP are the setup cost. Several disjoint SAMPLE_BEGIN/SAMPLE_END
-pairs can share one START, so consecutive intervals cost one pair each. Each
-sequence waits for earlier compute work on its queue. An interval therefore
-contains the dispatches between its two samples and removes any overlap between
-those dispatches and the work outside.
+OPEN and CLOSE are the setup cost, and many intervals can share them. An
+interval costs one START, which restarts every counter from zero, and one
+SAMPLE, which copies one register per counter and hardware instance. The copies
+dominate, so a counter of every workgroup processor costs more than one of every
+shader engine. The caller waits for the queue's compute work before START and
+before SAMPLE. An interval therefore contains the dispatches between the two and
+removes any overlap between those dispatches and the work outside. The copies
+are posted; one confirmed write after the last sequence covers all of them.
 
 Command storage can be encoded once with address zero.
 `counter_layout_query_relocations` then lists the address DWORDs to patch for

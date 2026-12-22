@@ -441,7 +441,8 @@ device ordinal, queue ordinal, command-buffer identity, command-index range,
 and executable function pattern. The session retains its own pattern bytes.
 Whole-invocation exclusions avoid dispatch capture; per-command exclusions are
 applied during retirement without a submission-time walk of the recording.
-Hardware counters require a native counter service and are rejected explicitly.
+Counter samples need PM4 queues and a provider with counter support; other
+devices reject them.
 
 ### Dispatch timing
 
@@ -479,6 +480,23 @@ later sink flush. Raw ticks use the exact native family's timestamp frequency;
 they have no inferred host epoch and cannot establish
 host-request-to-first-workgroup latency. Queue events remain the lighter option
 when device intervals are unnecessary.
+
+### Counter sampling
+
+`IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES` counts hardware events around
+each selected dispatch. Such a dispatch runs alone: the queue joins earlier
+compute work before it starts the counters and joins the dispatch before it
+reads them. The clocks stay fixed for the whole session, which slows all work on
+the device. An invocation that is not sampled skips the packets.
+
+The dispatches of one recording share a series. The queue claims and programs
+the counters before the first sampled dispatch and releases them at the end of
+the recording, or before the application's own counter capture. In between, each
+dispatch restarts the counters from zero and adds one sample. Reading the
+registers dominates its cost, which grows with the number of selected counters
+and the hardware instances behind each of them. A direct dispatch forms a series
+of its own. Contention is detected for a whole series: when another collector
+uses the counters during one, all of its samples are marked as contended.
 
 ## Memory construction
 

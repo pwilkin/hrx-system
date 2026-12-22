@@ -65,10 +65,15 @@ typedef struct iree_hal_amd_gpu_profile_dispatch_t {
 
 // Counter interval around one dispatch.
 typedef struct iree_hal_amd_gpu_profile_interval_t {
-  // Position of the interval's result among those of one execution.
+  // Position of the interval's sample among those of one execution.
   uint32_t index;
   // Zero, or why the dispatch has no interval.
   iree_hal_profile_collection_reasons_t omission;
+  // Offset of the record head the interval shares with others of its series,
+  // from the execution's first result.
+  uint64_t head_offset;
+  // Offset of the interval's own sample from the same place.
+  uint64_t sample_offset;
 } iree_hal_amd_gpu_profile_interval_t;
 
 // Native dispatch interval owned through host retirement. PM4 samples bracket
@@ -121,6 +126,17 @@ iree_status_t iree_hal_amd_gpu_profile_commands_append(
 uint32_t iree_hal_amd_gpu_profile_commands_count(
     const iree_hal_amd_gpu_profile_commands_t* commands);
 
+// Reserves results of one execution while recording. Counter intervals of one
+// series share a head of |length| bytes, which is the same for every series.
+// |length| keeps the alignment of the storage.
+iree_status_t iree_hal_amd_gpu_profile_commands_reserve_head(
+    iree_hal_amd_gpu_profile_commands_t* commands, uint32_t length,
+    uint64_t* out_offset);
+
+// Reserves the sample of one interval under the same rules.
+uint64_t iree_hal_amd_gpu_profile_commands_reserve_sample(
+    iree_hal_amd_gpu_profile_commands_t* commands, uint32_t length);
+
 // Optional inline capture metadata, present only during a profiling session.
 // The operation's publication owner alone updates this record. A native
 // operation may publish several chunks but contributes one public queue event.
@@ -134,7 +150,7 @@ typedef struct iree_hal_amd_gpu_profile_operation_t {
   // Whole-operation completion facts. Chunked execution derives independent
   // subranges and sample views in each native retirement record.
   iree_hal_amd_gpu_profile_completion_t completion;
-  // Leading counter results covered by the session's sample limit. Zero if the
+  // Leading counter samples covered by the session's sample limit. Zero if the
   // queue runs the operation without measuring it. All results of the operation
   // follow its timestamp pairs in the same sample storage.
   uint32_t sampled_count;
@@ -150,10 +166,15 @@ typedef struct iree_hal_amd_gpu_profile_operation_t {
 // Alignment of an operation's sample storage and of its first counter result.
 #define IREE_HAL_AMD_GPU_PROFILE_STORAGE_ALIGNMENT 16
 
-// Returns how many counter results |operation| writes, including those beyond
+// Returns how many counter samples |operation| writes, including those beyond
 // the session's sample limit.
 uint32_t iree_hal_amd_gpu_profile_capture_count(
     const iree_hal_amd_gpu_profile_operation_t* operation);
+
+// Returns the offsets of the record heads that |operation| writes when it is
+// measured, from its first counter result.
+const uint64_t* iree_hal_amd_gpu_profile_operation_heads(
+    const iree_hal_amd_gpu_profile_operation_t* operation, uint32_t* out_count);
 
 // Returns the offset of the first counter result in |operation|'s storage.
 static inline uint64_t iree_hal_amd_gpu_profile_captures_offset(
@@ -164,7 +185,8 @@ static inline uint64_t iree_hal_amd_gpu_profile_captures_offset(
 }
 
 // Returns the sample storage |operation| needs: its timestamp pairs followed by
-// its counter results of |result_length| bytes. Zero if it records neither.
+// its counter results. A direct dispatch has one of |result_length| bytes. Zero
+// if it records neither.
 uint64_t iree_hal_amd_gpu_profile_storage_length(
     const iree_hal_amd_gpu_profile_operation_t* operation,
     uint32_t result_length);

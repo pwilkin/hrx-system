@@ -61,9 +61,9 @@ class Pm4CounterTest : public Pm4DispatchTest {
   std::vector<amdf_gpu_counter_info_t> counters_;
 };
 
-// Two disjoint intervals between one START and one STOP measure two dispatches
+// Two disjoint intervals between one OPEN and one CLOSE measure two dispatches
 // of different size. A third dispatch between the intervals belongs to neither.
-TEST_F(Pm4CounterTest, IntervalsCountOnlyTheWorkBetweenTheirSamples) {
+TEST_F(Pm4CounterTest, IntervalsCountOnlyTheWorkBetweenStartAndSample) {
   const auto* kernel_product =
       kernels::transform::kKernels.Find(gpu_endpoint_info_);
   ASSERT_NE(kernel_product, nullptr)
@@ -99,7 +99,7 @@ TEST_F(Pm4CounterTest, IntervalsCountOnlyTheWorkBetweenTheirSamples) {
   constexpr uint64_t kSampleOffset = 4096;
   const uint64_t sample_stride = (layout.sample_byte_length + 255ull) & ~255ull;
   const uint64_t observation_length =
-      (kSampleOffset + 4 * sample_stride + 4095) & ~4095ull;
+      (kSampleOffset + 2 * sample_stride + 4095) & ~4095ull;
   GpuMemory* input = nullptr;
   GpuMemory* output = nullptr;
   GpuMemory* arguments = nullptr;
@@ -139,7 +139,7 @@ TEST_F(Pm4CounterTest, IntervalsCountOnlyTheWorkBetweenTheirSamples) {
   ASSERT_NO_FATAL_FAILURE(PrepareProgram(
       kernel.executable, kernel.entry_byte_offset, &program, "pm4"));
 
-  // Six indirect buffers: START, both sample pairs, STOP.
+  // Five indirect buffers: OPEN, START, both samples, CLOSE.
   struct Step {
     // Encoded sequence.
     amdf_gpu_counter_sequence_t sequence;
@@ -150,13 +150,11 @@ TEST_F(Pm4CounterTest, IntervalsCountOnlyTheWorkBetweenTheirSamples) {
     uint32_t word_count;
   };
   std::vector<Step> steps = {
-      {AMDF_GPU_COUNTER_SEQUENCE_START, kStateOffset},
-      {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN, kSampleOffset},
-      {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END, kSampleOffset + sample_stride},
-      {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_BEGIN,
-       kSampleOffset + 2 * sample_stride},
-      {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE_END, kSampleOffset + 3 * sample_stride},
-      {AMDF_GPU_COUNTER_SEQUENCE_STOP, 0},
+      {AMDF_GPU_COUNTER_SEQUENCE_OPEN, kStateOffset},
+      {AMDF_GPU_COUNTER_SEQUENCE_START, 0},
+      {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE, kSampleOffset},
+      {AMDF_GPU_COUNTER_SEQUENCE_SAMPLE, kSampleOffset + sample_stride},
+      {AMDF_GPU_COUNTER_SEQUENCE_CLOSE, 0},
   };
   uint32_t word_count = 0;
   for (Step& step : steps) {
@@ -198,16 +196,22 @@ TEST_F(Pm4CounterTest, IntervalsCountOnlyTheWorkBetweenTheirSamples) {
                          family_.format_features);
     commands.Dispatch(program, kGridSizes[i], 1, 1);
   };
+  // Barriers wait for the earlier dispatches.
   commands.SystemBarrier();
   call(0);
   call(1);
   dispatch(0);
+  commands.SystemBarrier();
   call(2);
   dispatch(1);
-  call(3);
+  commands.SystemBarrier();
+  call(1);
   dispatch(2);
+  commands.SystemBarrier();
+  call(3);
   call(4);
-  call(5);
+  // Confirms the posted samples before the barrier writes them back.
+  commands.WriteData32(observations->device_address + sizeof(uint32_t), 0);
   commands.SystemBarrier();
   commands.WriteData32(observations->device_address, 1);
   commands.PadToEightWords();
@@ -227,10 +231,10 @@ TEST_F(Pm4CounterTest, IntervalsCountOnlyTheWorkBetweenTheirSamples) {
     SCOPED_TRACE(i);
     std::vector<uint64_t> values(layout.value_count);
     amdf_gpu_counter_decode_flags_t flags = 0;
-    const uint8_t* begin = host + kSampleOffset + 2 * i * sample_stride;
     ASSERT_EQ(profiling_->counter_layout_decode(
-                  &layout, host + kStateOffset, begin, begin + sample_stride,
-                  layout.value_count, values.data(), &flags),
+                  &layout, host + kStateOffset,
+                  host + kSampleOffset + i * sample_stride, layout.value_count,
+                  values.data(), &flags),
               AMDF_STATUS_OK);
     EXPECT_EQ(flags, 0u) << "another collector used the counters";
     const uint64_t waves = measured[i] / kernel.wavefront_size;

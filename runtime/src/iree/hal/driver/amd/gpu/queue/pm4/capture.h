@@ -49,6 +49,10 @@ typedef struct iree_hal_amd_gpu_pm4_capture_sequence_t {
 // time. Overlap is reported and not prevented. Counter packets never wait for
 // a register, so an overlap only costs their values. The end of a trace waits
 // for the trace hardware, so callers must keep traces of two queues apart.
+//
+// Counter intervals that follow each other on one queue can form a series. They
+// share one claim of the hardware and one record head, and each adds a sample.
+// A head followed by one sample is the result of a single interval.
 typedef struct iree_hal_amd_gpu_pm4_capture_program_t {
   // Allocator owning this object and its trailing arrays.
   iree_allocator_t host_allocator;
@@ -74,6 +78,24 @@ typedef struct iree_hal_amd_gpu_pm4_capture_program_t {
   // Offset of this program's own header in the result record. Counters follow
   // it; a trace precedes it, because trace storage needs page alignment.
   uint32_t header_offset;
+  // Bytes of a counter record in front of its sample. The sample covers the
+  // rest of |result_length|.
+  uint32_t head_length;
+  // Parts of |begin| and |end| that a series of counter intervals repeats or
+  // shares. Empty for a trace.
+  struct {
+    // Waits for earlier compute work, claims the hardware and programs it.
+    // Takes the address of the head.
+    iree_hal_amd_gpu_pm4_capture_sequence_t open;
+    // Starts one interval at zero. The queue must not run compute work.
+    iree_hal_amd_gpu_pm4_capture_sequence_t start;
+    // Ends one interval under the same condition. Takes the address of the
+    // sample, which is posted until |close| completes.
+    iree_hal_amd_gpu_pm4_capture_sequence_t sample;
+    // Gives up the hardware and completes the record. Takes the address of the
+    // head.
+    iree_hal_amd_gpu_pm4_capture_sequence_t close;
+  } series;
 } iree_hal_amd_gpu_pm4_capture_program_t;
 
 // Encodes the packets of a counter |layout|. |ownership_address| is an

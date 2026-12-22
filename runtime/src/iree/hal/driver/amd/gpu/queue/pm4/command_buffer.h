@@ -43,27 +43,28 @@ iree_status_t iree_hal_amd_gpu_pm4_command_buffer_create(
 // reservation independent of queue geometry.
 enum { IREE_HAL_AMD_GPU_PM4_INLINE_BYTE_CAPACITY = 512 };
 
-// First packet headers of one recorded counter sequence.
-typedef struct iree_hal_amd_gpu_pm4_sampling_header_t {
-  // Header that executes the sequence.
-  uint32_t run;
-  // Header that turns the whole sequence into one NOP.
-  uint32_t skip;
-} iree_hal_amd_gpu_pm4_sampling_header_t;
+// First packet headers of two recorded counter sequences, the first one in the
+// low half.
+typedef struct iree_hal_amd_gpu_pm4_sampling_headers_t {
+  // Headers that execute the sequences.
+  uint64_t run;
+  // Headers that turn each whole sequence into one NOP.
+  uint64_t skip;
+} iree_hal_amd_gpu_pm4_sampling_headers_t;
 
 // Counter intervals a recording places around its own dispatches.
 typedef struct iree_hal_amd_gpu_pm4_sampling_t {
-  // Result records one execution writes.
+  // Dispatches one execution samples.
   uint32_t count;
-  // Bytes of one result record, or zero if the recording has no value slots for
-  // sampling.
+  // Bytes of the result record of a single interval, or zero if the recording
+  // has no value slots for sampling.
   uint32_t result_length;
   // Identifies the counter selection of the packets.
   uint32_t signature;
-  // Headers of the sequence before each sampled dispatch.
-  iree_hal_amd_gpu_pm4_sampling_header_t begin;
-  // Headers of the sequence after each sampled dispatch.
-  iree_hal_amd_gpu_pm4_sampling_header_t end;
+  // Headers of the sequences that open and close a series.
+  iree_hal_amd_gpu_pm4_sampling_headers_t series;
+  // Headers of the sequences before and after each sampled dispatch.
+  iree_hal_amd_gpu_pm4_sampling_headers_t interval;
 } iree_hal_amd_gpu_pm4_sampling_t;
 
 // Separately retained cold recording facts read directly by publication. The
