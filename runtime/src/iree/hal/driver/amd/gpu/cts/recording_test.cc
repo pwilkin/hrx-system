@@ -728,8 +728,8 @@ TEST_F(GpuNativeRecordingTest, DependentDispatchOrdersSetupAndLaunch) {
       {Case::kDma, {kDma, kJoin, kDma, kSetup, kDirect}},
       {Case::kIndirect, {kSetup, kDirect, kJoin, kAcquire, kSetup, kIndirect}},
       {Case::kProfile,
-       {kSetup, kJoin, kClock, kDirect, kJoin, kClock, kJoin, kAcquire, kSetup,
-        kJoin, kClock, kDirect, kJoin, kClock}},
+       {kSetup, kJoin, kClock, kDirect, kJoin, kClock, kSetup, kJoin, kAcquire,
+        kClock, kDirect, kJoin, kClock}},
   };
   for (const auto& [test, sequence] : cases) {
     SCOPED_TRACE(static_cast<int>(test));

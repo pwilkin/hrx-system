@@ -260,6 +260,15 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_kernel(
       iree_hal_amd_gpu_pm4_retirement_is_terminal(action));
 }
 
+// Returns the words of the completion that publish_commit emits after the
+// payload barrier. |has_samples| tells whether the piece posts samples for the
+// host.
+static uint32_t iree_hal_amd_gpu_pm4_completion_word_count(bool native_signal,
+                                                           bool has_samples) {
+  // A retirement record begins with a confirmed write of its own.
+  return native_signal ? (has_samples ? 5 : 0) + 8 : 14;
+}
+
 // Encodes one complete piece before native publication. USER publication is
 // infallible; KERNEL acceptance can defer without rebuilding or replaying it.
 static iree_hal_amd_gpu_pm4_publication_result_t
@@ -287,7 +296,26 @@ iree_hal_amd_gpu_pm4_publish_commit(
   uint32_t release_cache_control = 0;
   words = iree_hal_amd_gpu_pm4_barrier_emit_tail(words, after,
                                                  &release_cache_control);
+  const bool has_samples = profile && profile->completion.samples;
+  if (has_samples) {
+    // Samples are posted, so only cache work after the next confirmed write
+    // covers them. An acquire in |after| moves its cache work ahead of that
+    // write. The release always follows it.
+    uint32_t sample_cache_control = 0;
+    words = iree_hal_amd_gpu_pm4_barrier_emit_tail(
+        words,
+        (iree_hal_amd_gpu_pm4_barrier_t){.release_cache_control =
+                                             queue->options.barriers.release},
+        &sample_cache_control);
+    release_cache_control |= sample_cache_control;
+  }
   if (submission->signal) {
+    if (has_samples) {
+      // The signal still holds zero, so this confirmed write changes nothing.
+      const uint32_t unsignaled = 0;
+      words = iree_hal_amd_gpu_pm4_emit_write(
+          words, submission->signal->device_address, 1, &unsignaled);
+    }
     // One native completion establishes visibility for both dependent GPU
     // work and CPU retirement. Its signal remains owned by each observer.
     words = iree_hal_amd_gpu_pm4_emit_release32(
@@ -561,7 +589,8 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_transfer(
       wait_words + chunk.word_count +
       iree_hal_amd_gpu_pm4_barrier_word_count(before) +
       iree_hal_amd_gpu_pm4_barrier_tail_word_count(after) +
-      (native_signal ? 8 : 14) + (queue->kernel ? 0 : 8);
+      iree_hal_amd_gpu_pm4_completion_word_count(native_signal, false) +
+      (queue->kernel ? 0 : 8);
   iree_hal_amd_gpu_pm4_ring_t candidate = queue->producer.ring;
   iree_hal_amd_gpu_pm4_ring_reservation_t reservation;
   if (!iree_hal_amd_gpu_pm4_ring_try_reserve(
@@ -724,8 +753,7 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
   const bool native_signal =
       iree_hal_amd_gpu_pm4_needs_native_signal(submission->signals);
   const bool release_to_host =
-      sample_length || tracing ||
-      (command->inline_program && command->writes_private_data);
+      tracing || (command->inline_program && command->writes_private_data);
   const iree_hal_amd_gpu_pm4_barrier_t after = {
       .release_cache_control =
           command->release_cache_control |
@@ -733,7 +761,8 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
   };
   const uint32_t tail_words =
       iree_hal_amd_gpu_pm4_barrier_tail_word_count(after) +
-      (native_signal ? 8 : 14);
+      iree_hal_amd_gpu_pm4_completion_word_count(native_signal,
+                                                 sample_length != 0);
   uint32_t root_padding = 0;
   const bool chain = queue->kernel && !command->inline_program;
   if (chain) {
@@ -936,7 +965,7 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
   // The helper-to-kernel dependency can leave hidden counts or dispatch
   // packet geometry dirty in L2. Write them back before retirement lets the
   // host overwrite those slots, even when it never reads the old contents.
-  if (sample_length || tracing || prepare_words) {
+  if (tracing || prepare_words) {
     after.release_cache_control |= queue->options.barriers.release;
   }
   const uint32_t launch_words =
@@ -977,18 +1006,27 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
       before.execution &= ~IREE_HAL_AMD_GPU_PM4_BARRIER_EXECUTION_COMPUTE;
     }
   }
+  // The start time waits for earlier shaders unless an adjacent packet already
+  // does.
+  const bool joined =
+      sampling ||
+      (!prepare_words &&
+       (before.execution & IREE_HAL_AMD_GPU_PM4_BARRIER_EXECUTION_COMPUTE));
+  const uint32_t timestamp_words = sample_length ? (joined ? 6 : 8) + 8 : 0;
   const uint32_t body_words =
       wait_words + launch_words + scratch_words +
       (cooperative ? grid_prefix_words + 4 +
                          sizeof(iree_hal_amd_gpu_grid_sync_t) / sizeof(uint32_t)
                    : 0) +
-      (cooperative && indirect_parameters ? 6 : 0) + (sample_length ? 16 : 0) +
+      (cooperative && indirect_parameters ? 6 : 0) + timestamp_words +
       iree_hal_amd_gpu_pm4_sampling_word_count(sampling) +
       iree_hal_amd_gpu_pm4_sampling_word_count(tracing) +
       iree_hal_amd_gpu_pm4_barrier_word_count(grid_source) +
       iree_hal_amd_gpu_pm4_barrier_word_count(before) +
       iree_hal_amd_gpu_pm4_barrier_tail_word_count(after) +
-      (native_signal ? 8 : 14) + (queue->kernel ? 0 : 8);
+      iree_hal_amd_gpu_pm4_completion_word_count(native_signal,
+                                                 sample_length != 0) +
+      (queue->kernel ? 0 : 8);
   iree_hal_amd_gpu_pm4_ring_t candidate = queue->producer.ring;
   iree_hal_amd_gpu_pm4_ring_reservation_t reservation;
   if (!iree_hal_amd_gpu_pm4_ring_try_reserve(
@@ -1160,8 +1198,10 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
     if (sample_length) {
       iree_hal_amd_gpu_pm4_commit_samples(queue, sample_offset, sample_end,
                                           profile);
-      words = iree_hal_amd_gpu_pm4_emit_compute_flush(words);
-      words = iree_hal_amd_gpu_pm4_emit_clock(words, sample_address, true);
+      if (!joined) {
+        words = iree_hal_amd_gpu_pm4_emit_compute_flush(words);
+      }
+      words = iree_hal_amd_gpu_pm4_emit_clock(words, sample_address, false);
     }
     if (indirect_parameters) {
       words = iree_hal_amd_gpu_pm4_emit_dispatch_indirect(
@@ -1172,7 +1212,7 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
     }
     if (sample_length) {
       words = iree_hal_amd_gpu_pm4_emit_compute_flush(words);
-      words = iree_hal_amd_gpu_pm4_emit_clock(words, sample_address + 8, true);
+      words = iree_hal_amd_gpu_pm4_emit_clock(words, sample_address + 8, false);
     }
     if (sampling) {
       words = iree_hal_amd_gpu_pm4_capture_sequence_emit(
@@ -1243,7 +1283,8 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_control(
            : iree_hal_amd_gpu_control_word_count(submission->control.command)) +
       iree_hal_amd_gpu_pm4_barrier_word_count(before) +
       iree_hal_amd_gpu_pm4_barrier_tail_word_count(after) +
-      (native_signal ? 8 : 14) + (queue->kernel ? 0 : 8);
+      iree_hal_amd_gpu_pm4_completion_word_count(native_signal, false) +
+      (queue->kernel ? 0 : 8);
   iree_hal_amd_gpu_pm4_ring_t candidate = queue->producer.ring;
   iree_hal_amd_gpu_pm4_ring_reservation_t reservation;
   if (!iree_hal_amd_gpu_pm4_ring_try_reserve(

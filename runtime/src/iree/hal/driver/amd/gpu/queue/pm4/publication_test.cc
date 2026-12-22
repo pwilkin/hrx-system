@@ -201,7 +201,9 @@ class PublicationTest
                 iree_hal_amd_gpu_pm4_dispatch_request_t request,
                 iree_hal_amd_gpu_pm4_publication_result_t expected =
                     IREE_HAL_AMD_GPU_PM4_PUBLICATION_FINISHED,
-                iree_hal_amd_gpu_profile_operation_t* profile = nullptr) {
+                iree_hal_amd_gpu_profile_operation_t* profile = nullptr,
+                iree_hal_amd_gpu_pm4_barrier_t before = {},
+                iree_hal_amd_gpu_pm4_barrier_t after = {}) {
     auto config = iree_hal_make_static_dispatch_config(1, 1, 1);
     config.workgroup_count_ref = request.parameters;
     IREE_ASSERT_OK(iree_hal_amd_gpu_pm4_dispatch_prepare(
@@ -209,6 +211,8 @@ class PublicationTest
         request.bindings.count, request.flags, &request.launch));
     const iree_hal_amd_gpu_pm4_dispatch_publication_t publication = {
         .dispatch = &request,
+        .before = before,
+        .after = after,
         .profile = profile,
     };
     std::vector<uint64_t> addresses(request.bindings.count);
@@ -654,6 +658,88 @@ TEST_P(PublicationTest, PrivateIndirectWritesReleaseEvenWithEmptyBarriers) {
   EXPECT_EQ(packet.kernarg_address, binding_.device_address + 16);
   Retire(2);
   iree_hal_amd_gpu_kernarg_layout_free(layout);
+}
+
+TEST_P(PublicationTest, PostedTimesAreConfirmedBeforeTheReleaseCoversThem) {
+  const iree_hal_amd_gpu_metadata_kernel_t metadata = {};
+  iree_hal_amd_gpu_kernarg_layout_t layout = {};
+  iree_hal_amd_gpu_pm4_function_t function = {
+      .base = {.metadata = &metadata, .kernarg = &layout},
+      .launch = programs_.blit,
+  };
+  const iree_hal_amd_gpu_pm4_dispatch_request_t request = {
+      .function = &function,
+  };
+  iree::hal::cts::TestProfileSink sink;
+  iree::hal::cts::TestProfileSinkInitialize(&sink);
+  const iree_hal_device_profiling_options_t options = {
+      .data_families = IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS,
+      .sink = iree::hal::cts::TestProfileSinkAsBase(&sink),
+  };
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_begin(
+      &options, 1, 1, 0, /*counters=*/nullptr, /*traces=*/nullptr,
+      iree_allocator_system(), &queue_.profile));
+  alignas(16) std::array<uint32_t, 64> samples_storage = {};
+  iree_hal_amd_gpu_byte_storage_t storage = {};
+  storage.memory.contents =
+      iree_make_byte_span(samples_storage.data(), sizeof(samples_storage));
+  storage.address = 0x80000;
+  storage.capacity = sizeof(samples_storage);
+  iree_hal_amd_gpu_byte_storage_pool_t samples = {.current = &storage};
+  queue_.samples = &samples;
+  iree_hal_amd_gpu_profile_operation_t operation = {};
+  iree_hal_amd_gpu_profile_operation_initialize(
+      queue_.profile, 0, IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_DISPATCH, 0, 0, 1,
+      &operation);
+  operation.completion.count = 1;
+  operation.completion.sample_stride =
+      sizeof(iree_hal_amd_gpu_profile_sample_t);
+  const iree_hal_amd_gpu_pm4_barrier_t join = {
+      .execution = IREE_HAL_AMD_GPU_PM4_BARRIER_EXECUTION_COMPUTE};
+  // An acquire moves the payload's cache work ahead of the completion.
+  const iree_hal_amd_gpu_pm4_barrier_t acquires = {
+      .release_cache_control = release(), .acquire_cache_control = acquire()};
+  const std::array<
+      std::pair<iree_hal_amd_gpu_pm4_barrier_t, iree_hal_amd_gpu_pm4_barrier_t>,
+      3>
+      barriers = {{{{}, {}}, {join, {}}, {{}, acquires}}};
+  for (uint32_t i = 0; i < barriers.size(); ++i) {
+    SCOPED_TRACE(i);
+    ASSERT_NO_FATAL_FAILURE(
+        Dispatch(i, request, IREE_HAL_AMD_GPU_PM4_PUBLICATION_FINISHED,
+                 &operation, barriers[i].first, barriers[i].second));
+    uint32_t joins_before_launch = 0, joins_after_launch = 0, clocks = 0;
+    bool launched = false, confirmed = false, released = false;
+    while (inspected_ < doorbell_) {
+      const uint32_t* packet = words_.data() + inspected_;
+      const uint32_t opcode = (packet[0] >> 8) & 255;
+      const uint32_t count = 2 + ((packet[0] >> 16) & 0x3FFF);
+      ASSERT_LE(count, doorbell_ - inspected_);
+      const bool confirms = packet[1] & (1u << 20);
+      if (opcode == kDispatch) {
+        EXPECT_EQ(clocks, 1u);
+        launched = true;
+      } else if (opcode == 0x46) {
+        ++(launched ? joins_after_launch : joins_before_launch);
+      } else if (opcode == 0x40) {
+        EXPECT_FALSE(confirms);
+        EXPECT_EQ(launched ? joins_after_launch : joins_before_launch, 1u);
+        ++clocks;
+      } else if (opcode == 0x37 && clocks == 2) {
+        confirmed |= confirms;
+      } else if (opcode == 0x49 && !released) {
+        // The first release commits the retirement record.
+        EXPECT_TRUE(confirmed);
+        EXPECT_NE((packet[1] >> 12) & 0xfff, 0u);
+        released = true;
+      }
+      inspected_ += count;
+    }
+    EXPECT_EQ(clocks, 2u);
+    EXPECT_TRUE(released);
+    Retire(i);
+  }
+  IREE_EXPECT_OK(iree_hal_amd_gpu_profile_end(queue_.profile));
 }
 
 // Counter sequences that each consist of one NOP carrying the sequence and the

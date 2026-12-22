@@ -81,6 +81,9 @@ typedef struct iree_hal_amd_gpu_pm4_command_buffer_t {
   iree_hal_amd_gpu_pm4_barrier_t pending_barrier;
   // Copies recorded since the last join; drained before the program exits.
   bool pending_dma;
+  // Command bytes recorded when the closing join of the last timed dispatch
+  // was appended. No shader runs at that point of a timed execution.
+  uint32_t timed_length;
   // Posted clock destinations awaiting a native write drain.
   iree_hal_amd_gpu_timestamp_writes_t timestamps;
   // Private-data offset of the invocation-owned posted-write acknowledgement.
@@ -1237,6 +1240,31 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_prepare_grid(
       IREE_HAL_AMD_GPU_PM4_VALUE_INSTANCE, batch_offset, true);
 }
 
+// Packets that time one dispatch, and the NOPs that replace them in executions
+// without a profiling session. A dispatch can begin with a join of earlier
+// shaders and always ends with one. The low half of the header input is for
+// packets with a join, the high half for a clock read alone.
+enum {
+  IREE_HAL_AMD_GPU_PM4_CLOCK_WORDS = 6,
+  IREE_HAL_AMD_GPU_PM4_JOINED_CLOCK_WORDS = 2 + 6,
+};
+#define IREE_HAL_AMD_GPU_PM4_PROFILE_RUN_HEADERS UINT64_C(0xc0044000c0004600)
+#define IREE_HAL_AMD_GPU_PM4_PROFILE_SKIP_HEADERS UINT64_C(0xc0041000c0061000)
+
+// Fixes up one clock read of |word_count| words at |offset|. It writes to
+// |sample_offset| in the execution's timestamps.
+static iree_status_t iree_hal_amd_gpu_pm4_command_clock(
+    iree_hal_amd_gpu_pm4_command_buffer_t* buffer, uint32_t offset,
+    uint32_t word_count, uint64_t sample_offset) {
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_recording_fixup(
+      &buffer->recording.storage, offset,
+      IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_HEADER, 0,
+      word_count == IREE_HAL_AMD_GPU_PM4_CLOCK_WORDS ? 32 : 0, 0));
+  return iree_hal_amd_gpu_pm4_command_pointer(
+      buffer, false, offset + (word_count - 2) * 4,
+      IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_ADDRESS, sample_offset, false);
+}
+
 static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
     iree_hal_command_buffer_t* base, iree_hal_executable_t* executable,
     iree_hal_executable_function_t token, iree_hal_dispatch_config_t config,
@@ -1272,6 +1300,9 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
   }
   const bool prepare_grid =
       iree_hal_amd_gpu_pm4_dispatch_needs_grid(function, flags);
+  const bool follows_timed_dispatch =
+      buffer->timed_length &&
+      buffer->timed_length == buffer->recording.storage.commands.length;
   uint32_t parameters_value = 0;
   if (indirect_parameters) {
     const uint32_t parameter_length =
@@ -1354,11 +1385,16 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
   // payloads the shader reads only after DISPATCH_DIRECT. The previous
   // dispatch has its own state, so the MEC can program these registers while
   // its waves run. Indirect grid preparation can itself read shader results.
-  // Keep it and profiling packets behind the original dependency.
+  // Keep it and the packets of a counter interval behind the original
+  // dependency.
+  iree_hal_amd_gpu_profile_interval_t interval = {0};
+  const iree_hal_amd_gpu_pm4_capture_program_t* sampling =
+      iree_hal_amd_gpu_pm4_command_select_sampling(
+          buffer, function->base.metadata->reflection_name, &interval.omission);
   const iree_hal_amd_gpu_pm4_barrier_t dependency =
       iree_hal_amd_gpu_pm4_command_take_barrier(buffer);
   const uint32_t join_words =
-      !indirect_parameters && !buffer->program->profile &&
+      !indirect_parameters && !sampling &&
               iree_hal_amd_gpu_pm4_barrier_is_local_compute(&buffer->profile,
                                                             dependency)
           ? iree_hal_amd_gpu_pm4_barrier_word_count(dependency)
@@ -1407,10 +1443,6 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
   // The interval opens after all preparation work and closes after the
   // dispatch's end time, so it measures only the dispatch and leaves its
   // duration alone.
-  iree_hal_amd_gpu_profile_interval_t interval = {0};
-  const iree_hal_amd_gpu_pm4_capture_program_t* sampling =
-      iree_hal_amd_gpu_pm4_command_select_sampling(
-          buffer, function->base.metadata->reflection_name, &interval.omission);
   if (sampling) {
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_sampling_boundary(
         buffer, &sampling->begin, IREE_HAL_AMD_GPU_PM4_VALUE_SAMPLING_BEGIN));
@@ -1419,9 +1451,23 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
                                     ? 24 + function->launch.user_data_count
                                     : 22;
   const uint32_t dispatch_words = indirect_parameters ? 4 : 5;
-  const uint32_t profile_words = buffer->program->profile ? 8 : 0;
+  // The start time waits for earlier shaders. A barrier, an opening counter
+  // interval and the end of a timed dispatch have already done so. Grid
+  // preparation runs a shader after them.
+  const bool joined =
+      sampling ||
+      (!prepare_grid && (follows_timed_dispatch ||
+                         (dependency.execution &
+                          IREE_HAL_AMD_GPU_PM4_BARRIER_EXECUTION_COMPUTE)));
+  uint32_t begin_words = 0;
+  uint32_t end_words = 0;
+  if (buffer->program->profile) {
+    begin_words = joined ? IREE_HAL_AMD_GPU_PM4_CLOCK_WORDS
+                         : IREE_HAL_AMD_GPU_PM4_JOINED_CLOCK_WORDS;
+    end_words = IREE_HAL_AMD_GPU_PM4_JOINED_CLOCK_WORDS;
+  }
   const uint32_t word_count =
-      launch_words + join_words + dispatch_words + 2 * profile_words;
+      launch_words + join_words + begin_words + dispatch_words + end_words;
   uint32_t command_offset = 0;
   uint32_t* words = NULL;
   IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_recording_commands(
@@ -1441,9 +1487,11 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
       &function->launch, dispatch.geometry.partial_size);
   const uint32_t profile_begin_offset =
       command_offset + (uint32_t)(cursor - words) * 4;
-  if (buffer->program->profile) {
-    cursor = iree_hal_amd_gpu_pm4_emit_compute_flush(cursor);
-    cursor = iree_hal_amd_gpu_pm4_emit_clock(cursor, 0, true);
+  if (begin_words) {
+    if (!joined) {
+      cursor = iree_hal_amd_gpu_pm4_emit_compute_flush(cursor);
+    }
+    cursor = iree_hal_amd_gpu_pm4_emit_clock(cursor, 0, false);
   }
   if (indirect_parameters) {
     iree_hal_amd_gpu_pm4_emit_dispatch_indirect(cursor, 0, initiator);
@@ -1452,24 +1500,18 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
         cursor, dispatch.geometry.workgroup_count, initiator);
   }
   if (buffer->program->profile) {
-    const uint32_t profile_end_offset = command_offset + (word_count - 8) * 4;
+    // The publication confirms these posted writes before it completes.
     uint32_t* end =
         iree_hal_amd_gpu_pm4_emit_compute_flush(cursor + dispatch_words);
-    iree_hal_amd_gpu_pm4_emit_clock(end, 0, true);
+    iree_hal_amd_gpu_pm4_emit_clock(end, 0, false);
+    buffer->timed_length = buffer->recording.storage.commands.length;
     const uint64_t sample_offset = (uint64_t)buffer->program->dispatch_count *
                                    sizeof(iree_hal_amd_gpu_profile_sample_t);
-    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_recording_fixup(
-        &buffer->recording.storage, profile_begin_offset,
-        IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_HEADER, 0, 0, 0));
-    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_recording_fixup(
-        &buffer->recording.storage, profile_end_offset,
-        IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_HEADER, 0, 0, 0));
-    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_pointer(
-        buffer, false, profile_begin_offset + 6 * 4,
-        IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_ADDRESS, sample_offset, false));
-    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_pointer(
-        buffer, false, profile_end_offset + 6 * 4,
-        IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_ADDRESS, sample_offset + 8, false));
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_clock(
+        buffer, profile_begin_offset, begin_words, sample_offset));
+    IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_clock(
+        buffer, command_offset + (word_count - end_words) * 4, end_words,
+        sample_offset + 8));
     iree_hal_amd_gpu_profile_dispatch_t capture;
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_executable_profile_dispatch(
         executable, token, &dispatch.geometry, flags, &capture));
@@ -1544,7 +1586,7 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
   }
   if (indirect_parameters) {
     IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_pm4_command_pointer(
-        buffer, false, command_offset + (word_count - profile_words - 3) * 4,
+        buffer, false, command_offset + (word_count - end_words - 3) * 4,
         parameters_value, config.workgroup_count_ref.offset, false));
   }
   const uint64_t* image_addresses =
@@ -1643,9 +1685,9 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_values(
   values[IREE_HAL_AMD_GPU_PM4_VALUE_CONTINUATION] = continuation;
   if (buffer->program->profile) {
     values[IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_ADDRESS] = samples.timestamps;
-    // Each disabled eight-word NOP consumes the compute join and clock read.
     values[IREE_HAL_AMD_GPU_PM4_VALUE_PROFILE_HEADER] =
-        samples.timestamps ? UINT32_C(0xc0004600) : UINT32_C(0xc0061000);
+        samples.timestamps ? IREE_HAL_AMD_GPU_PM4_PROFILE_RUN_HEADERS
+                           : IREE_HAL_AMD_GPU_PM4_PROFILE_SKIP_HEADERS;
   }
   const iree_hal_amd_gpu_pm4_sampling_t* sampling = &buffer->program->sampling;
   if (sampling->result_length) {

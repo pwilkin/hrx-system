@@ -452,13 +452,16 @@ submission. Recorded command buffers must retain it at recording time with
 `IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_PROFILE_METADATA` or
 `IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_DISPATCH_METADATA`.
 
-PM4 records two native timestamp words per dispatch in invocation-owned argument
+PM4 records two native timestamp words per dispatch in invocation-owned sample
 storage. Sample packets join prior compute before the start and the dispatch's
 compute before the end. They measure isolated dispatch completion, including
-native issue and join costs; enabling them changes dispatch overlap. The normal
+native issue and join costs; enabling them changes dispatch overlap. A start that
+directly follows a recorded compute barrier or the end of another timed dispatch
+relies on that join. Timestamp writes are posted: the completion of the
+submission confirms them once and then writes them back for the host. The normal
 GPU fixup pass supplies the sample addresses. Profile-capable recordings retain
 optional sample packets and fixups; the packets become NOPs for an unprofiled
-invocation.
+invocation, which then overlaps dispatches like an ordinary recording.
 
 AQL enables the native queue's firmware timestamp mode for dispatch capture.
 Each sampled dispatch receives an invocation-owned 64-byte native completion
