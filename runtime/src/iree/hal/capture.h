@@ -194,7 +194,7 @@ typedef uint32_t iree_hal_capture_set_flags_t;
 enum iree_hal_capture_set_flag_bits_e {
   IREE_HAL_CAPTURE_SET_FLAG_NONE = 0u,
   // Requires the device's stable profiling clocks for the lifetime of the set.
-  // This changes the speed of all work on the device, including other
+  // This can change the speed of all work on the device, including other
   // processes. Creation returns IREE_STATUS_UNAVAILABLE while another process
   // controls the clocks and IREE_STATUS_UNIMPLEMENTED when the implementation
   // has no such control.

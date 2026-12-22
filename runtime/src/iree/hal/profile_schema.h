@@ -2039,7 +2039,7 @@ enum iree_hal_profile_collection_flag_bits_e {
   IREE_HAL_PROFILE_COLLECTION_FLAG_NONE = 0u,
 
   // The device's stable profiling clocks were held for the whole session. They
-  // differ from the clocks of an unprofiled run.
+  // can differ from the clocks of an unprofiled run.
   IREE_HAL_PROFILE_COLLECTION_FLAG_STABLE_CLOCKS = 1u << 0,
 
   // Part of the measurement was never compared with known work on this exact

@@ -59,9 +59,11 @@ amdf_status_t amdf_gpu_umd_clock_lease_acquire(
   amdf_gpu_umd_clock_lease_t lease = {
       .context_id = context.out.alloc.ctx_id,
   };
+  // Every profiling state turns off clock and power gating. The standard one
+  // runs far below the clocks of ordinary work.
   union drm_amdgpu_ctx request = {
       .in = {.op = AMDGPU_CTX_OP_SET_STABLE_PSTATE,
-             .flags = AMDGPU_CTX_STABLE_PSTATE_STANDARD,
+             .flags = AMDGPU_CTX_STABLE_PSTATE_PEAK,
              .ctx_id = lease.context_id},
   };
   if (ioctl(device->render_descriptor, DRM_IOCTL_AMDGPU_CTX, &request) != 0) {

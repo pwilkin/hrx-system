@@ -521,12 +521,14 @@ typedef struct amdf_gpu_profiling_api_t {
       const void* sample, uint32_t value_capacity, uint64_t* out_values,
       amdf_gpu_counter_decode_flags_t* out_flags);
 
-  /// Requests the device's standard stable clocks for profiling.
+  /// Requests the device's peak clocks for profiling.
   ///
   /// Counter clocks of some blocks are gated under the automatic power policy,
-  /// and shader clocks vary with load. This request pins the driver's standard
-  /// profiling state until the lease is destroyed. The setting is device-wide:
-  /// it changes the speed of every process on the device. The driver admits one
+  /// and shader clocks vary with load. This request turns gating off and holds
+  /// the highest clocks until the lease is destroyed, so profiled work runs at
+  /// about its ordinary speed. The device can still lower the clocks at a power
+  /// or temperature limit. The setting is device-wide: it applies to every
+  /// process on the device and raises its idle power. The driver admits one
   /// holder per device; while another process or lease holds a stable state the
   /// call returns the native error and leaves `out_lease` unchanged, and the
   /// caller decides whether to measure under the policy already in effect. The

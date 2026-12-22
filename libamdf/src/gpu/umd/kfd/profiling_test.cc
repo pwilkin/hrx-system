@@ -53,7 +53,7 @@ int ContextOperation(drm_amdgpu_ctx* context) {
     }
     case AMDGPU_CTX_OP_SET_STABLE_PSTATE:
       EXPECT_EQ(context->in.ctx_id, 41u);
-      EXPECT_EQ(context->in.flags, uint32_t{AMDGPU_CTX_STABLE_PSTATE_STANDARD});
+      EXPECT_EQ(context->in.flags, uint32_t{AMDGPU_CTX_STABLE_PSTATE_PEAK});
       if (native_state->request_error) {
         return Fail(native_state->request_error);
       }

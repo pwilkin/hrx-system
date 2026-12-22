@@ -486,8 +486,8 @@ when device intervals are unnecessary.
 `IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES` counts hardware events around
 each selected dispatch. Such a dispatch runs alone: the queue joins earlier
 compute work before it starts the counters and joins the dispatch before it
-reads them. The clocks stay fixed for the whole session, which slows all work on
-the device. An invocation that is not sampled skips the packets.
+reads them. The session holds the device's peak clocks if no other process
+controls them. An invocation that is not sampled skips the packets.
 
 The dispatches of one recording share a series. The queue claims and programs
 the counters before the first sampled dispatch and releases them at the end of

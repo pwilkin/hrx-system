@@ -143,10 +143,12 @@ value can stall the queue there.
 
 ## Stable clocks
 
-`clock_lease_create` requests the driver's standard profiling clocks. The
-setting changes the speed of every process on the device and has one holder. A
-refusal leaves the choice to the caller: measure under the current policy or
-stop.
+`clock_lease_create` requests the driver's peak profiling state. It turns clock
+gating off, which some counters need, and holds the highest clocks, so profiled
+work keeps about its ordinary speed. A device at its power or temperature limit
+can still run slower. The setting applies to every process on the device and has
+one holder. A refusal leaves the choice to the caller: measure under the current
+policy or stop.
 
 ## Clock units and correlation
 
