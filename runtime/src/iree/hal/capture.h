@@ -164,6 +164,16 @@ IREE_API_EXPORT iree_status_t iree_hal_capture_query_counters(
     const iree_hal_queue_family_t* queue_family, iree_host_size_t capacity,
     iree_hal_capture_counter_info_t* out_counters, iree_host_size_t* out_count);
 
+// Returns the entry of |counters| that |name| refers to, or NULL.
+//
+// An implementation's own counter name takes precedence. A metric name such as
+// "subgroups" selects the first counter of the metric that the implementation
+// verified, or its first counter if it verified none.
+IREE_API_EXPORT const iree_hal_capture_counter_info_t*
+iree_hal_capture_find_counter(iree_host_size_t count,
+                              const iree_hal_capture_counter_info_t* counters,
+                              iree_string_view_t name);
+
 //===----------------------------------------------------------------------===//
 // iree_hal_capture_set_t
 //===----------------------------------------------------------------------===//
@@ -275,9 +285,8 @@ typedef struct iree_hal_capture_set_info_t {
 //
 // Counter and trace hardware belongs to the whole device. The caller orders
 // submissions so that at most one capture interval of each kind executes on a
-// device at a time. An
-// implementation that can detect an overlap, or a foreign collector, reports it
-// as CONTENDED when the result is decoded.
+// device at a time. An implementation that can detect an overlap, or a foreign
+// collector, reports it as CONTENDED when the result is decoded.
 //
 // Thread-safe. The device must outlive the set.
 typedef struct iree_hal_capture_set_t iree_hal_capture_set_t;

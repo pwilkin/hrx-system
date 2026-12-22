@@ -79,6 +79,33 @@ IREE_API_EXPORT iree_status_t iree_hal_capture_query_counters(
   return status;
 }
 
+IREE_API_EXPORT const iree_hal_capture_counter_info_t*
+iree_hal_capture_find_counter(iree_host_size_t count,
+                              const iree_hal_capture_counter_info_t* counters,
+                              iree_string_view_t name) {
+  IREE_ASSERT_ARGUMENT(!count || counters);
+  if (iree_string_view_is_empty(name)) {
+    return NULL;
+  }
+  const iree_hal_capture_counter_info_t* metric_match = NULL;
+  for (iree_host_size_t i = 0; i < count; ++i) {
+    if (iree_string_view_equal(counters[i].name, name)) {
+      return &counters[i];
+    }
+    const bool verified = iree_any_bit_set(
+        counters[i].flags, IREE_HAL_CAPTURE_COUNTER_FLAG_VERIFIED);
+    if ((!metric_match ||
+         (verified &&
+          !iree_any_bit_set(metric_match->flags,
+                            IREE_HAL_CAPTURE_COUNTER_FLAG_VERIFIED))) &&
+        iree_string_view_equal(iree_hal_capture_metric_name(counters[i].metric),
+                               name)) {
+      metric_match = &counters[i];
+    }
+  }
+  return metric_match;
+}
+
 //===----------------------------------------------------------------------===//
 // iree_hal_capture_set_t
 //===----------------------------------------------------------------------===//

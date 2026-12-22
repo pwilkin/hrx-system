@@ -77,67 +77,30 @@ static bool iree_hal_counter_profile_is_verified(
   return iree_any_bit_set(info->flags, IREE_HAL_CAPTURE_COUNTER_FLAG_VERIFIED);
 }
 
-// Returns the best counter of |metric|: the first one the implementation
-// verified, otherwise the first one. Returns NULL if there is none.
-static const iree_hal_capture_counter_info_t*
-iree_hal_counter_profile_find_metric(
-    iree_host_size_t info_count, const iree_hal_capture_counter_info_t* infos,
-    iree_hal_capture_metric_t metric) {
-  const iree_hal_capture_counter_info_t* match = NULL;
-  for (iree_host_size_t i = 0; i < info_count; ++i) {
-    if (infos[i].metric != metric ||
-        infos[i].value_type != IREE_HAL_CAPTURE_VALUE_TYPE_UINT64) {
-      continue;
-    }
-    if (iree_hal_counter_profile_is_verified(&infos[i])) {
-      return &infos[i];
-    }
-    if (!match) {
-      match = &infos[i];
-    }
-  }
-  return match;
-}
-
-// Resolves a requested name, preferring the implementation's own names.
+// Resolves a requested name.
 static iree_status_t iree_hal_counter_profile_resolve_name(
     iree_host_size_t info_count, const iree_hal_capture_counter_info_t* infos,
     iree_string_view_t name, iree_hal_counter_profile_counter_t* out_counter) {
-  for (iree_host_size_t i = 0; i < info_count; ++i) {
-    if (!iree_string_view_equal(infos[i].name, name)) {
-      continue;
-    }
-    if (infos[i].value_type != IREE_HAL_CAPTURE_VALUE_TYPE_UINT64) {
-      return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
-                              "counter `%.*s` has fractional values, which "
-                              "counter samples cannot hold",
-                              (int)name.size, name.data);
-    }
-    *out_counter = (iree_hal_counter_profile_counter_t){
-        .info = infos[i],
-        .name = infos[i].name,
-    };
-    return iree_ok_status();
+  const iree_hal_capture_counter_info_t* info =
+      iree_hal_capture_find_counter(info_count, infos, name);
+  if (!info) {
+    return iree_make_status(IREE_STATUS_UNAVAILABLE,
+                            "the device has no counter `%.*s`", (int)name.size,
+                            name.data);
   }
-  for (iree_hal_capture_metric_t metric = IREE_HAL_CAPTURE_METRIC_NATIVE + 1;
-       metric < IREE_HAL_CAPTURE_METRIC_COUNT; ++metric) {
-    const iree_string_view_t metric_name = iree_hal_capture_metric_name(metric);
-    if (!iree_string_view_equal(metric_name, name)) {
-      continue;
-    }
-    const iree_hal_capture_counter_info_t* info =
-        iree_hal_counter_profile_find_metric(info_count, infos, metric);
-    if (info) {
-      *out_counter = (iree_hal_counter_profile_counter_t){
-          .info = *info,
-          .name = metric_name,
-      };
-      return iree_ok_status();
-    }
+  if (info->value_type != IREE_HAL_CAPTURE_VALUE_TYPE_UINT64) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "counter `%.*s` has fractional values, which "
+                            "counter samples cannot hold",
+                            (int)name.size, name.data);
   }
-  return iree_make_status(IREE_STATUS_UNAVAILABLE,
-                          "the device has no counter `%.*s`", (int)name.size,
-                          name.data);
+  *out_counter = (iree_hal_counter_profile_counter_t){
+      .info = *info,
+      .name = iree_string_view_equal(info->name, name)
+                  ? info->name
+                  : iree_hal_capture_metric_name(info->metric),
+  };
+  return iree_ok_status();
 }
 
 static iree_status_t iree_hal_counter_profile_create_set(
@@ -187,13 +150,12 @@ static iree_status_t iree_hal_counter_profile_select(
 
   for (iree_hal_capture_metric_t metric = IREE_HAL_CAPTURE_METRIC_NATIVE + 1;
        metric < IREE_HAL_CAPTURE_METRIC_COUNT; ++metric) {
+    const iree_string_view_t name = iree_hal_capture_metric_name(metric);
     const iree_hal_capture_counter_info_t* info =
-        iree_hal_counter_profile_find_metric(info_count, infos, metric);
-    if (info) {
-      counters[count++] = (iree_hal_counter_profile_counter_t){
-          .info = *info,
-          .name = iree_hal_capture_metric_name(metric),
-      };
+        iree_hal_capture_find_counter(info_count, infos, name);
+    if (info && info->value_type == IREE_HAL_CAPTURE_VALUE_TYPE_UINT64) {
+      counters[count++] =
+          (iree_hal_counter_profile_counter_t){.info = *info, .name = name};
     }
   }
   if (!count) {

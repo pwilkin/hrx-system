@@ -457,6 +457,40 @@ TEST_F(CaptureTest, CreationKeepsKindsApart) {
   EXPECT_EQ(capture_set, nullptr);
 }
 
+TEST(CaptureCounterTest, FindPrefersNativeNamesAndVerifiedCounters) {
+  auto counter = [](const char* name, iree_hal_capture_metric_t metric,
+                    bool verified) {
+    iree_hal_capture_counter_info_t info = {};
+    info.name = iree_make_cstring_view(name);
+    info.metric = metric;
+    info.flags = verified ? IREE_HAL_CAPTURE_COUNTER_FLAG_VERIFIED
+                          : IREE_HAL_CAPTURE_COUNTER_FLAG_NONE;
+    return info;
+  };
+  const iree_hal_capture_counter_info_t counters[] = {
+      counter("waves_a", IREE_HAL_CAPTURE_METRIC_SUBGROUPS, false),
+      counter("waves_b", IREE_HAL_CAPTURE_METRIC_SUBGROUPS, true),
+      counter("waves_c", IREE_HAL_CAPTURE_METRIC_SUBGROUPS, true),
+      counter("items_a", IREE_HAL_CAPTURE_METRIC_WORKITEMS, false),
+      counter("items_b", IREE_HAL_CAPTURE_METRIC_WORKITEMS, false),
+      counter("", IREE_HAL_CAPTURE_METRIC_NATIVE, true),
+      counter("instructions", IREE_HAL_CAPTURE_METRIC_NATIVE, false),
+      counter("all", IREE_HAL_CAPTURE_METRIC_INSTRUCTIONS, true),
+  };
+  auto find = [&](const char* name) {
+    return iree_hal_capture_find_counter(IREE_ARRAYSIZE(counters), counters,
+                                         iree_make_cstring_view(name));
+  };
+  EXPECT_EQ(find("waves_a"), &counters[0]);
+  EXPECT_EQ(find("subgroups"), &counters[1]);
+  EXPECT_EQ(find("workitems"), &counters[3]);
+  EXPECT_EQ(find("instructions"), &counters[6]);
+  EXPECT_EQ(find("scalar-instructions"), nullptr);
+  EXPECT_EQ(find(""), nullptr);
+  EXPECT_EQ(iree_hal_capture_find_counter(0, nullptr, IREE_SV("subgroups")),
+            nullptr);
+}
+
 TEST(CaptureSpecTest, CapturesRequireTheDispatchRole) {
   iree_hal_queue_family_spec_t family =
       MakeFamily(IREE_HAL_QUEUE_FAMILY_SPEC_FLAG_COMMAND_CAPTURES);
