@@ -354,3 +354,45 @@ const iree_profile_att_dispatch_t* iree_profile_att_profile_find_dispatch(
   }
   return NULL;
 }
+
+bool iree_profile_att_trace_covers_command_buffer(
+    const iree_profile_att_trace_t* trace) {
+  return trace->record.command_buffer_id != 0 &&
+         trace->record.command_index == UINT32_MAX;
+}
+
+static bool iree_profile_att_profile_function_matches(
+    const iree_profile_att_profile_t* profile,
+    iree_hal_profile_session_id_t session_id, uint64_t executable_id,
+    uint32_t function_ordinal, iree_string_view_t pattern) {
+  const iree_profile_att_function_t* function_info =
+      iree_profile_att_profile_find_function(profile, session_id, executable_id,
+                                             function_ordinal);
+  return function_info &&
+         iree_string_view_match_pattern(function_info->name, pattern);
+}
+
+bool iree_profile_att_profile_trace_covers_function(
+    const iree_profile_att_profile_t* profile,
+    const iree_profile_att_trace_t* trace, iree_string_view_t pattern) {
+  if (!iree_profile_att_trace_covers_command_buffer(trace)) {
+    return iree_profile_att_profile_function_matches(
+        profile, trace->session_id, trace->record.executable_id,
+        trace->record.function_ordinal, pattern);
+  }
+  for (iree_host_size_t i = 0; i < profile->dispatch_count; ++i) {
+    const iree_profile_att_dispatch_t* dispatch = &profile->dispatches[i];
+    if (dispatch->session_id == trace->session_id &&
+        dispatch->physical_device_ordinal ==
+            trace->record.physical_device_ordinal &&
+        dispatch->queue_ordinal == trace->record.queue_ordinal &&
+        dispatch->record.submission_id == trace->record.submission_id &&
+        dispatch->record.command_buffer_id == trace->record.command_buffer_id &&
+        iree_profile_att_profile_function_matches(
+            profile, dispatch->session_id, dispatch->record.executable_id,
+            dispatch->record.function_ordinal, pattern)) {
+      return true;
+    }
+  }
+  return false;
+}

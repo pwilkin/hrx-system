@@ -280,6 +280,10 @@ iree_status_t iree_profile_att_decode_trace(
       .callback_status = iree_ok_status(),
       .rocprofiler = rocprofiler,
   };
+  if (iree_status_is_ok(status) && trace->data.data_length == 0) {
+    // This part of the hardware ran none of the traced work.
+    return iree_ok_status();
+  }
   if (iree_status_is_ok(status)) {
     status = iree_profile_att_make_rocprofiler_status(
         rocprofiler->decoder_create(&context.decoder,

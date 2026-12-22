@@ -228,5 +228,36 @@ TEST(DeviceProfilingTest, SampleLimitRequiresCounterSamples) {
   iree_hal_device_group_release(group);
 }
 
+TEST(DeviceProfilingTest, InvalidTraceOptionsAreRejected) {
+  testing::TempFilePath path("device_profiling", ".ireeprof");
+  iree_hal_device_group_t* group = CreateDeviceGroup({kQueueEvents});
+  const std::initializer_list<std::string> cases[] = {
+      // Options of a family the session does not collect.
+      {"--device_profiling_mode=queue-events",
+       "--device_profiling_trace_max_traces=2"},
+      {"--device_profiling_mode=queue-events",
+       "--device_profiling_trace_buffer_size=4096"},
+      {"--device_profiling_mode=executable-traces",
+       "--device_profiling_trace_max_traces=-1"},
+      {"--device_profiling_mode=executable-traces",
+       "--device_profiling_trace_buffer_size=-1"},
+  };
+  for (const auto& flags : cases) {
+    SCOPED_TRACE(*(flags.begin() + 1));
+    IREE_ASSERT_OK(ParseFlags({"--device_profiling_trace_max_traces=0",
+                               "--device_profiling_trace_buffer_size=0",
+                               "--device_profiling_output=" + path.path()}));
+    IREE_ASSERT_OK(ParseFlags(flags));
+    iree_hal_profiling_from_flags_t* profiling = nullptr;
+    IREE_EXPECT_STATUS_IS(IREE_STATUS_INVALID_ARGUMENT,
+                          iree_hal_begin_device_group_profiling_from_flags(
+                              group, iree_allocator_system(), &profiling));
+    EXPECT_EQ(nullptr, profiling);
+  }
+  IREE_ASSERT_OK(ParseFlags({"--device_profiling_trace_max_traces=0",
+                             "--device_profiling_trace_buffer_size=0"}));
+  iree_hal_device_group_release(group);
+}
+
 }  // namespace
 }  // namespace iree::tooling

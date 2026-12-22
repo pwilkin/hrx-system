@@ -141,6 +141,16 @@ const iree_profile_att_dispatch_t* iree_profile_att_profile_find_dispatch(
     const iree_profile_att_profile_t* profile,
     const iree_profile_att_trace_t* trace);
 
+// Returns true if |trace| covers one execution of a whole command buffer.
+bool iree_profile_att_trace_covers_command_buffer(
+    const iree_profile_att_trace_t* trace);
+
+// Returns true if |trace| covers a function whose name matches |pattern|. A
+// trace of a command buffer covers the functions of its dispatch events.
+bool iree_profile_att_profile_trace_covers_function(
+    const iree_profile_att_profile_t* profile,
+    const iree_profile_att_trace_t* trace, iree_string_view_t pattern);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

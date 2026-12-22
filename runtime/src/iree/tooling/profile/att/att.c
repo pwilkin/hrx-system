@@ -33,34 +33,61 @@ static bool iree_profile_att_trace_matches(
       trace->record.dispatch_event_id != (uint64_t)id) {
     return false;
   }
-  const iree_profile_att_function_t* function_info =
-      iree_profile_att_profile_find_function(profile, trace->session_id,
-                                             trace->record.executable_id,
-                                             trace->record.function_ordinal);
   if (iree_string_view_is_empty(filter) ||
       iree_string_view_equal(filter, IREE_SV("*"))) {
     return true;
   }
-  return function_info &&
-         iree_string_view_match_pattern(function_info->name, filter);
+  return iree_profile_att_profile_trace_covers_function(profile, trace, filter);
 }
+
+// Returns the function name of |trace| or a placeholder.
+static iree_string_view_t iree_profile_att_trace_name(
+    const iree_profile_att_profile_t* profile,
+    const iree_profile_att_trace_t* trace) {
+  if (iree_profile_att_trace_covers_command_buffer(trace)) {
+    return IREE_SV("<command_buffer>");
+  }
+  const iree_profile_att_function_t* function_info =
+      iree_profile_att_profile_find_function(profile, trace->session_id,
+                                             trace->record.executable_id,
+                                             trace->record.function_ordinal);
+  return function_info ? function_info->name : IREE_SV("<unknown>");
+}
+
+// Ways in which the trace differs from a complete record of its operation.
+typedef struct iree_profile_att_trace_condition_t {
+  // Bit in the record's flags.
+  iree_hal_profile_executable_trace_flags_t flag;
+  // Name in both report formats.
+  const char* name;
+} iree_profile_att_trace_condition_t;
+static const iree_profile_att_trace_condition_t
+    iree_profile_att_trace_conditions[] = {
+        {IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_TRUNCATED, "truncated"},
+        {IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_INCOMPLETE, "incomplete"},
+        {IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_CONTENDED, "contended"},
+};
 
 static void iree_profile_att_print_trace_header_text(
     const iree_profile_att_profile_t* profile,
     const iree_profile_att_trace_t* trace,
     const iree_profile_att_decoded_trace_t* decoded_trace, FILE* file) {
-  const iree_profile_att_function_t* function_info =
-      iree_profile_att_profile_find_function(profile, trace->session_id,
-                                             trace->record.executable_id,
-                                             trace->record.function_ordinal);
+  const iree_string_view_t name = iree_profile_att_trace_name(profile, trace);
   const iree_profile_att_dispatch_t* dispatch =
       iree_profile_att_profile_find_dispatch(profile, trace);
-  fprintf(file, "ATT session %" PRIu64 " trace %" PRIu64 "\n",
-          trace->session_id, trace->record.trace_id);
+  fprintf(file, "ATT session %" PRIu64 " trace %" PRIu64 " shader_engine %u",
+          trace->session_id, trace->record.trace_id,
+          trace->record.shader_engine);
+  for (iree_host_size_t i = 0;
+       i < IREE_ARRAYSIZE(iree_profile_att_trace_conditions); ++i) {
+    if (trace->record.flags & iree_profile_att_trace_conditions[i].flag) {
+      fprintf(file, " %s", iree_profile_att_trace_conditions[i].name);
+    }
+  }
+  fputc('\n', file);
   fprintf(file, "  executable=%" PRIu64 " function=%" PRIu32 " name=%.*s\n",
           trace->record.executable_id, trace->record.function_ordinal,
-          function_info ? (int)function_info->name.size : 9,
-          function_info ? function_info->name.data : "<unknown>");
+          (int)name.size, name.data);
   fprintf(file,
           "  device=%" PRIu32 " queue=%" PRIu32 " submission=%" PRIu64
           " command_buffer=%" PRIu64 " command_index=%" PRIu32 "\n",
@@ -129,28 +156,31 @@ static iree_status_t iree_profile_att_print_trace_jsonl(
     const iree_profile_att_profile_t* profile,
     const iree_profile_att_trace_t* trace,
     iree_profile_att_decoded_trace_t* decoded_trace, FILE* file) {
-  const iree_profile_att_function_t* function_info =
-      iree_profile_att_profile_find_function(profile, trace->session_id,
-                                             trace->record.executable_id,
-                                             trace->record.function_ordinal);
   const iree_profile_att_dispatch_t* dispatch =
       iree_profile_att_profile_find_dispatch(profile, trace);
   fprintf(file,
           "{\"type\":\"att_trace\",\"session_id\":%" PRIu64
-          ",\"trace_id\":%" PRIu64 ",\"dispatch_event_id\":%" PRIu64
-          ",\"submission_id\":%" PRIu64 ",\"command_buffer_id\":%" PRIu64
-          ",\"command_index\":%" PRIu32 ",\"executable_id\":%" PRIu64
-          ",\"function_ordinal\":%" PRIu32
+          ",\"trace_id\":%" PRIu64 ",\"shader_engine\":%" PRIu32
+          ",\"dispatch_event_id\":%" PRIu64 ",\"submission_id\":%" PRIu64
+          ",\"command_buffer_id\":%" PRIu64 ",\"command_index\":%" PRIu32
+          ",\"executable_id\":%" PRIu64 ",\"function_ordinal\":%" PRIu32
           ",\"physical_device_ordinal\":%" PRIu32 ",\"queue_ordinal\":%" PRIu32
           ",\"stream_id\":%" PRIu64 ",\"key\":",
           trace->session_id, trace->record.trace_id,
-          trace->record.dispatch_event_id, trace->record.submission_id,
-          trace->record.command_buffer_id, trace->record.command_index,
-          trace->record.executable_id, trace->record.function_ordinal,
-          trace->record.physical_device_ordinal, trace->record.queue_ordinal,
-          trace->record.stream_id);
-  iree_profile_fprint_json_string(
-      file, function_info ? function_info->name : IREE_SV("<unknown>"));
+          trace->record.shader_engine, trace->record.dispatch_event_id,
+          trace->record.submission_id, trace->record.command_buffer_id,
+          trace->record.command_index, trace->record.executable_id,
+          trace->record.function_ordinal, trace->record.physical_device_ordinal,
+          trace->record.queue_ordinal, trace->record.stream_id);
+  iree_profile_fprint_json_string(file,
+                                  iree_profile_att_trace_name(profile, trace));
+  for (iree_host_size_t i = 0;
+       i < IREE_ARRAYSIZE(iree_profile_att_trace_conditions); ++i) {
+    fprintf(file, ",\"%s\":%s", iree_profile_att_trace_conditions[i].name,
+            trace->record.flags & iree_profile_att_trace_conditions[i].flag
+                ? "true"
+                : "false");
+  }
   fprintf(file,
           ",\"raw_bytes\":%" PRIhsz ",\"gfxip\":%" PRIu64 ",\"waves\":%" PRIu64
           ",\"occupancy\":%" PRIu64 ",\"instruction_events\":%" PRIu64

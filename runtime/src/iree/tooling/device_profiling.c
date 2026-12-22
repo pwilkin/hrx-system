@@ -89,6 +89,23 @@ IREE_FLAG(
     "the device's default. Later dispatches run unsampled and the profile\n"
     "records how many. Use --device_profiling_filter_* to choose dispatches.");
 IREE_FLAG(
+    int64_t, device_profiling_trace_max_traces, 0,
+    "Most operations traced by --device_profiling_mode=executable-traces, or\n"
+    "0 for the device's default. Later operations run untraced and the\n"
+    "profile records how many. Use --device_profiling_filter_* to choose\n"
+    "operations.");
+IREE_FLAG(
+    int64_t, device_profiling_trace_buffer_size, 0,
+    "Bytes reserved for each part of a trace the device records separately,\n"
+    "or 0 for the device's default. A trace that does not fit is truncated\n"
+    "and marked as such.");
+IREE_FLAG_LIST(
+    string, device_profiling_trace_selection,
+    "Optional name=value choice of what --device_profiling_mode=\n"
+    "executable-traces records. May be specified multiple times; the HAL\n"
+    "driver defines the names and rejects unknown ones. AMD GPUs take\n"
+    "shader_engine_mask, workgroup_processor and simd.");
+IREE_FLAG(
     bool, device_profiling_allow_partial, false,
     "Lets each device keep the largest part of --device_profiling_mode it\n"
     "supports instead of failing when it rejects a data family. A device also\n"
@@ -540,6 +557,55 @@ static iree_status_t iree_hal_profiling_from_flags_begin_partial(
   return status;
 }
 
+// Parses the trace flags. |out_options| refers to the selections in |storage|.
+static iree_status_t iree_hal_profile_trace_options_from_flags(
+    iree_hal_device_profiling_data_families_t data_families,
+    iree_host_size_t storage_capacity, iree_string_pair_t* storage,
+    iree_hal_profile_trace_options_t* out_options) {
+  *out_options = (iree_hal_profile_trace_options_t){0};
+  if (FLAG_device_profiling_trace_max_traces < 0 ||
+      FLAG_device_profiling_trace_buffer_size < 0) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "--device_profiling_trace_max_traces and "
+                            "--device_profiling_trace_buffer_size must be "
+                            "non-negative");
+  }
+  const iree_flag_string_list_t selections =
+      FLAG_device_profiling_trace_selection_list();
+  if (!iree_any_bit_set(data_families,
+                        IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES) &&
+      (FLAG_device_profiling_trace_max_traces != 0 ||
+       FLAG_device_profiling_trace_buffer_size != 0 || selections.count != 0)) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "--device_profiling_trace_* requires "
+                            "--device_profiling_mode=executable-traces");
+  }
+  if (selections.count > storage_capacity) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "--device_profiling_trace_selection may be specified at most %" PRIhsz
+        " times",
+        storage_capacity);
+  }
+  for (iree_host_size_t i = 0; i < selections.count; ++i) {
+    if (iree_string_view_split(selections.values[i], '=', &storage[i].key,
+                               &storage[i].value) < 0 ||
+        iree_string_view_is_empty(storage[i].key) ||
+        iree_string_view_is_empty(storage[i].value)) {
+      return iree_make_status(
+          IREE_STATUS_INVALID_ARGUMENT,
+          "--device_profiling_trace_selection expects name=value, got '%.*s'",
+          (int)selections.values[i].size, selections.values[i].data);
+    }
+  }
+  *out_options = (iree_hal_profile_trace_options_t){
+      .max_trace_count = (uint64_t)FLAG_device_profiling_trace_max_traces,
+      .partition_length = (uint64_t)FLAG_device_profiling_trace_buffer_size,
+      .selections = {selections.count, storage},
+  };
+  return iree_ok_status();
+}
+
 static iree_status_t iree_hal_begin_device_list_profiling_from_flags(
     iree_host_size_t device_count, iree_hal_device_t* const* devices,
     iree_allocator_t host_allocator,
@@ -579,6 +645,10 @@ static iree_status_t iree_hal_begin_device_list_profiling_from_flags(
   }
   options.counter_samples.max_sample_count =
       (uint64_t)FLAG_device_profiling_counter_max_samples;
+  iree_string_pair_t trace_selections[16];
+  IREE_RETURN_IF_ERROR(iree_hal_profile_trace_options_from_flags(
+      options.data_families, IREE_ARRAYSIZE(trace_selections), trace_selections,
+      &options.executable_traces));
   if (options.data_families == IREE_HAL_DEVICE_PROFILING_DATA_NONE) {
     if (counter_names.count != 0) {
       return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,

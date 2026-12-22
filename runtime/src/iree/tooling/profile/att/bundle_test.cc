@@ -249,6 +249,73 @@ TEST(AttBundleTest, KeepsSessionLocalRelationshipsDistinct) {
   iree_profile_att_profile_deinitialize(&profile);
 }
 
+// A trace of a whole command buffer covers the functions its execution
+// dispatched, not those of other executions.
+TEST(AttBundleTest, CommandBufferTraceCoversItsDispatches) {
+  iree_profile_att_profile_t profile;
+  iree_profile_att_profile_initialize(iree_allocator_system(), &profile);
+
+  std::vector<uint8_t> function_payload;
+  for (const uint8_t name : {'a', 'b', 'c'}) {
+    iree_hal_profile_executable_function_record_t function =
+        iree_hal_profile_executable_function_record_default();
+    function.record_length = sizeof(function) + 1;
+    function.executable_id = 10;
+    function.function_ordinal = name - 'a';
+    function.name_length = 1;
+    AppendRecord(&function_payload, function, {name});
+  }
+  IREE_ASSERT_OK(ParseChunk(&profile,
+                            IREE_HAL_PROFILE_CONTENT_TYPE_EXECUTABLE_FUNCTIONS,
+                            function_payload));
+
+  // Submission 8 dispatches a and b. Submission 9 dispatches c.
+  std::vector<uint8_t> dispatch_payload;
+  for (uint32_t i = 0; i < 3; ++i) {
+    iree_hal_profile_dispatch_event_t dispatch =
+        iree_hal_profile_dispatch_event_default();
+    dispatch.event_id = 1 + i;
+    dispatch.submission_id = i < 2 ? 8 : 9;
+    dispatch.command_buffer_id = 7;
+    dispatch.command_index = i;
+    dispatch.executable_id = 10;
+    dispatch.function_ordinal = i;
+    AppendRecord(&dispatch_payload, dispatch);
+  }
+  iree_hal_profile_file_record_t dispatch_chunk = MakeChunk(
+      IREE_HAL_PROFILE_CONTENT_TYPE_DISPATCH_EVENTS, dispatch_payload);
+  dispatch_chunk.header.physical_device_ordinal = 0;
+  dispatch_chunk.header.queue_ordinal = 5;
+  IREE_ASSERT_OK(
+      iree_profile_att_profile_parse_record(&profile, &dispatch_chunk));
+
+  iree_profile_att_trace_t trace = {};
+  trace.record = iree_hal_profile_executable_trace_record_default();
+  trace.record.submission_id = 8;
+  trace.record.command_buffer_id = 7;
+  trace.record.physical_device_ordinal = 0;
+  trace.record.queue_ordinal = 5;
+  EXPECT_TRUE(iree_profile_att_trace_covers_command_buffer(&trace));
+  EXPECT_TRUE(iree_profile_att_profile_trace_covers_function(&profile, &trace,
+                                                             IREE_SV("a")));
+  EXPECT_TRUE(iree_profile_att_profile_trace_covers_function(&profile, &trace,
+                                                             IREE_SV("b")));
+  EXPECT_FALSE(iree_profile_att_profile_trace_covers_function(&profile, &trace,
+                                                              IREE_SV("c")));
+
+  // A trace of one command covers only its own function.
+  trace.record.command_index = 1;
+  trace.record.executable_id = 10;
+  trace.record.function_ordinal = 1;
+  EXPECT_FALSE(iree_profile_att_trace_covers_command_buffer(&trace));
+  EXPECT_FALSE(iree_profile_att_profile_trace_covers_function(&profile, &trace,
+                                                              IREE_SV("a")));
+  EXPECT_TRUE(iree_profile_att_profile_trace_covers_function(&profile, &trace,
+                                                             IREE_SV("b")));
+
+  iree_profile_att_profile_deinitialize(&profile);
+}
+
 TEST(AttBundleTest, RejectsMalformedCodeObjectLength) {
   iree_profile_att_profile_t profile;
   iree_profile_att_profile_initialize(iree_allocator_system(), &profile);
