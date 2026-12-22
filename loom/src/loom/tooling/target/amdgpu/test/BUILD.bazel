@@ -74,6 +74,24 @@ iree_cli_test(
     tools = {"benchmark": "//loom/src/loom/tools/loom-benchmark"},
 )
 
+iree_py_test(
+    name = "benchmark_counters_test",
+    srcs = ["benchmark_counters_test.py"],
+    args = [
+        "$(location //loom/src/loom/tools/loom-benchmark)",
+        "$(location //loom/src/loom/tooling/target/amdgpu/testdata:benchmark_profile_policy.loom)",
+    ],
+    data = [
+        "//loom/src/loom/tooling/target/amdgpu/testdata:benchmark_profile_policy.loom",
+        "//loom/src/loom/tools/loom-benchmark",
+    ],
+    resource_group = GPU_DEVICE_RESOURCE_GROUP,
+    tags = [
+        "iree-run-requirement=libamdf.resource.amd_gpu",
+    ],
+    target_compatible_with = _AMDGPU_EXECUTION_COMPATIBLE_WITH,
+)
+
 iree_cli_test(
     name = "benchmark_profile_policy_test",
     data = ["//loom/src/loom/tooling/target/amdgpu/testdata:benchmark_profile_policy.loom"],
