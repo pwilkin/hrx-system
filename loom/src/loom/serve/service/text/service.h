@@ -65,6 +65,9 @@ typedef struct loom_serve_text_service_options_t {
   // One or two device-fed epochs between transport/admission observations.
   // Two requires drafting; output credit and speculative residency cover both.
   iree_host_size_t continuation_epochs;
+  // Accepts X-Loom-Counters. Counting fixes the device clocks for the duration
+  // of the selected phase and can include work of other device users.
+  bool request_counters;
   // Controls only event retention and sampling for this service.
   loom_service_history_mode_t history_mode;
   // Optional trusted host observation of settled request failures.
@@ -127,6 +130,9 @@ iree_status_t loom_serve_text_service_try_open_checkpoint(
 // outside ordinary decoding. Compaction admits its temporary destination union
 // before moving. state_trim events report copy, release
 // and maintenance costs separately from model epochs.
+// X-Loom-Counters: PHASE=NAME[,NAME...] counts hardware events around every
+// stage submission of the request's prefill or decode phase and reports them in
+// the final response. It requires the request_counters option.
 // X-Loom-Session selects retained state, not a durable session. Active or
 // queued named sessions reject overlapping requests. X-Loom-Checkpoint selects
 // an explicit pinned endpoint only after full canonical-history validation.

@@ -301,6 +301,58 @@ publication, not network delivery or client-visible TTFT. Text's separate
 selected token, including EOS; it is not the first-output metric. Router-held
 time remains outside both server-side latency distributions.
 
+## Count hardware events of one request
+
+`--request_counters` lets a chat or completion request count hardware events of
+its own `prefill` or `decode` phase. The server records the counters around the
+model stages of the epochs that advance that phase. No profiling session,
+restart or second client is involved, and other phases run unchanged.
+
+```shell
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -H 'X-Loom-Counters: decode=subgroups,vector-instructions' \
+  -d '{"model":"scout","max_tokens":64,
+       "messages":[{"role":"user","content":"Hello"}]}' |
+  jq '.hardware_counters | .epochs as $epochs | .warnings,
+      (.counters[] | {name, unit, per_epoch: (.total / $epochs)})'
+```
+
+Counter names are those of
+[`loom-benchmark --capture-counter`](../../workflows/benchmark-results.md#count-hardware-events):
+common metrics such as `subgroups` or names defined by the device. The device
+counts all of them in one execution. `counters` holds the sums over every
+counted stage submission.
+
+| Field | Meaning |
+| --- | --- |
+| `phase` | The selected phase. |
+| `epochs` | Device epochs issued for the request in this phase. |
+| `submissions` | Model stage submissions that were counted. |
+| `skipped_submissions` | Submissions of those epochs that ran without counters. |
+| `failure` | First reason a submission was not counted; absent otherwise. |
+| `counters` | Definition, `total`, `min` and `max` of each counter. |
+| `warnings` | What limits the meaning of the values. |
+
+After admission, a missing count does not fail the request. An error that the
+device driver returns while it reads the results does, as any other device error.
+`warnings` can contain:
+
+- `incomplete`: part of the phase is missing from the values.
+- `shared_epochs`: some epochs also advanced other requests. Their work cannot be
+  separated and is included. Send the request to an otherwise idle server to
+  avoid it.
+- `mixed_phases`: the model issued the last prefill epoch together with the
+  first decode epoch. The prefill values include that decode epoch. The decode
+  values leave it out, so they are also `incomplete`.
+- `contended`, `device_wide_counter`, `unverified_counter`: as for
+  `loom-benchmark`.
+
+Some devices fix their clocks while counters are selected, from the arrival of
+the request until the end of the phase. Do not compare `timings` of a counted
+request with those of ordinary ones, and leave the option off on servers whose
+clients are not trusted to affect other requests.
+
 ## Poll bounded history
 
 Without a selector, `/logz` reads server scope. `X-Loom-Model` selects a model:

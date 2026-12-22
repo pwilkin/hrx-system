@@ -60,6 +60,11 @@ IREE_FLAG(int32_t, heartbeat_ms, 1000,
           "Interval in milliseconds between periodic samples in model "
           "history. Zero disables periodic sampling.");
 
+IREE_FLAG(bool, request_counters, false,
+          "Lets text requests count hardware events of their prefill or decode "
+          "phase with the X-Loom-Counters header. Counting fixes the device "
+          "clocks for that phase and can include other users of the device.");
+
 static iree_status_t loom_serve_main_ready(loom_serve_http_listener_t* listener,
                                            iree_host_size_t model_count) {
   char storage[IREE_ASYNC_ADDRESS_MAX_FORMAT_LENGTH];
@@ -349,6 +354,7 @@ int loom_serve_main(int argc, char** argv,
     registration_options.device_group = group;
     registration_options.heartbeat_interval =
         (iree_duration_t)FLAG_heartbeat_ms * 1000000;
+    registration_options.request_counters = FLAG_request_counters;
     status = loom_serve_registry_allocate(
         0, NULL, (iree_host_size_t)FLAG_model_capacity,
         loom_serve_model_registration_factory(&registration_options),

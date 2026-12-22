@@ -14,6 +14,7 @@
 #include "loom/serve/service/text/media_projector.h"
 #include "loom/serve/service/text/model.h"
 #include "loom/serve/service/text/prefix_cache.h"
+#include "loom/serve/service/text/request_counters.h"
 #include "loom/serve/service/text/sequence.h"
 #include "loom/serve/service/text/sink.h"
 #include "loom/service/inspection.h"
@@ -106,6 +107,8 @@ typedef struct loom_serve_text_session_t {
     loom_serve_text_sequence_t sequence;
     // Owned device features, released as their consuming prefill retires.
     loom_serve_text_media_request_t* media;
+    // Owned hardware counters around one phase of this request, or NULL.
+    loom_serve_text_request_counters_t* hardware_counters;
     // Next model action or terminal state of source translation.
     loom_serve_text_request_phase_t phase;
     // Prepared input retained through epoch, output, and prefix-cache borrows.

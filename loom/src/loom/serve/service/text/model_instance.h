@@ -71,6 +71,11 @@ struct loom_serve_text_model_t {
   iree_host_size_t stage_count;
   // Original native bindings borrowing stages, retained for explicit restore.
   loom_runtime_stage_t* stage_bindings;
+  // Borrowed stages the native module executes: the original ones or those of
+  // the selected variant. NULL after that variant was released.
+  const loom_serve_text_stage_t* selected_stages;
+  // Number of entries in |selected_stages|.
+  iree_host_size_t selected_stage_count;
   // Maximum input positions admitted in one device epoch.
   iree_host_size_t token_capacity;
   // Maximum distinct rows admitted in one device epoch.

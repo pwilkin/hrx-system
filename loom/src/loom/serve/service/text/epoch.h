@@ -201,6 +201,14 @@ iree_host_size_t loom_serve_text_epoch_prepare(
     const loom_serve_packed_span_t* scheduled, loom_serve_text_epoch_t* epoch,
     loom_serve_text_continuation_t* continuation);
 
+// Returns how many device epochs of a submission advance the row of one first
+// span in the prefill or in the decode phase. |continuation| is the one planned
+// with the epoch, or NULL for an isolated span.
+iree_host_size_t loom_serve_text_epoch_count_phase(
+    const loom_serve_text_epoch_t* epoch,
+    const loom_serve_text_continuation_t* continuation,
+    iree_host_size_t span_ordinal, bool prefill);
+
 // Tries to submit a packed cohort or the current isolated span without waiting.
 // continuation is required for packed execution and unused for isolated modes.
 // Known-input sequences request an owned host snapshot of their packed cohort.

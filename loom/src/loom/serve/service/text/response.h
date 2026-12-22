@@ -8,6 +8,7 @@
 #define LOOM_SERVE_SERVICE_TEXT_RESPONSE_H_
 
 #include "iree/base/api.h"
+#include "loom/runtime/command/counter_capture.h"
 #include "loom/serve/service/text/request.h"
 
 #ifdef __cplusplus
@@ -37,6 +38,25 @@ typedef struct loom_serve_text_timings_t {
   bool draft_counts_known;
 } loom_serve_text_timings_t;
 
+// Hardware counters around the epochs that ran one phase of a request.
+typedef struct loom_serve_text_hardware_counters_t {
+  // Counted phase: prefill when true, otherwise decode.
+  bool prefill;
+  // Completed device epochs that advanced the request in this phase.
+  iree_host_size_t epoch_count;
+  // Stage submissions of those epochs that ran without counters.
+  iree_host_size_t skipped_submission_count;
+  // At least one epoch also advanced other requests, whose work was counted.
+  bool shared_epochs;
+  // The last prefill epoch was issued together with a decode epoch, whose work
+  // was counted.
+  bool mixed_phases;
+  // First failure to record or read counters, or OK.
+  iree_status_code_t failure;
+  // Sums over the counted submissions.
+  loom_counter_capture_result_t result;
+} loom_serve_text_hardware_counters_t;
+
 // Borrowed output metadata copied from a session at each publication. Identity
 // and creation time remain fixed across a response; counters include only
 // committed tokens, never rejected speculative predictions.
@@ -60,6 +80,8 @@ typedef struct loom_serve_text_response_t {
   } usage;
   // Completed work and request-observed model intervals.
   loom_serve_text_timings_t timings;
+  // Counters the request selected, borrowed for the encoder call, or NULL.
+  const loom_serve_text_hardware_counters_t* hardware_counters;
 } loom_serve_text_response_t;
 
 // Appends the shared identity prefix of one JSON response object.
@@ -73,6 +95,11 @@ iree_status_t loom_serve_text_response_usage(
 
 // Appends the shared request timing object without a field name.
 iree_status_t loom_serve_text_response_timings(
+    const loom_serve_text_response_t* response, iree_string_builder_t* output);
+
+// Appends a hardware_counters field with its leading comma, or nothing when the
+// request selected none.
+iree_status_t loom_serve_text_response_hardware_counters(
     const loom_serve_text_response_t* response, iree_string_builder_t* output);
 
 #ifdef __cplusplus

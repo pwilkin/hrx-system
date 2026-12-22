@@ -204,6 +204,47 @@ iree_status_t loom_serve_text_service_try_open_checkpoint(
   return iree_ok_status();
 }
 
+// Prepares the counters named by a request header while the client can still
+// receive an ordinary error response. Counters that cannot be measured decline
+// the request: a client that asks for them should not mistake their absence.
+static iree_status_t loom_serve_text_prepare_counters(
+    loom_serve_text_service_t* service, iree_string_view_t text, bool encodes,
+    loom_serve_http_status_t* out_response_status,
+    loom_serve_text_request_counters_t** out_counters) {
+  *out_response_status = LOOM_SERVE_HTTP_STATUS_BAD_REQUEST;
+  if (encodes) {
+    return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
+                            "X-Loom-Counters requires a generation request");
+  }
+  if (!service->request_counters) {
+    *out_response_status = LOOM_SERVE_HTTP_STATUS_FORBIDDEN;
+    return iree_make_status(IREE_STATUS_PERMISSION_DENIED,
+                            "X-Loom-Counters is disabled; start the server "
+                            "with --request_counters");
+  }
+  loom_serve_text_counter_selection_t selection;
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_counter_selection_parse(text, &selection),
+      "X-Loom-Counters");
+  iree_status_t status = loom_serve_text_request_counters_allocate(
+      service->model, &selection, service->host_allocator, out_counters);
+  switch (iree_status_code(status)) {
+    case IREE_STATUS_NOT_FOUND:
+    case IREE_STATUS_INVALID_ARGUMENT:
+    case IREE_STATUS_RESOURCE_EXHAUSTED:
+      // The device lacks a counter or cannot count the selection together.
+      break;
+    case IREE_STATUS_UNIMPLEMENTED:
+      *out_response_status = LOOM_SERVE_HTTP_STATUS_NOT_IMPLEMENTED;
+      break;
+    default:
+      // For example, another process controls the clocks.
+      *out_response_status = LOOM_SERVE_HTTP_STATUS_SERVICE_UNAVAILABLE;
+      break;
+  }
+  return status;
+}
+
 static void loom_serve_text_enqueue(loom_serve_text_service_t* service,
                                     loom_serve_http_claim_t* claim,
                                     const loom_serve_http_request_t* request,
@@ -350,9 +391,24 @@ static void loom_serve_text_enqueue(loom_serve_text_service_t* service,
     return;
   }
   loom_serve_text_submission_t submission = {.name = name};
+  iree_string_view_t counters;
+  if (loom_serve_http_request_lookup_header(request, IREE_SV("X-Loom-Counters"),
+                                            &counters)) {
+    loom_serve_http_status_t response_status;
+    status = loom_serve_text_prepare_counters(service, counters, encodes,
+                                              &response_status,
+                                              &submission.hardware_counters);
+    if (!iree_status_is_ok(status)) {
+      loom_serve_text_http_answer_error(
+          &service->lifecycle, claim, receipt, LOOM_SERVICE_WORK_DECLINED,
+          response_status, status, service->host_allocator);
+      return;
+    }
+  }
   status = loom_serve_text_http_sink_allocate(
       claim, protocol, service->host_allocator, &submission.sink);
   if (!iree_status_is_ok(status)) {
+    loom_serve_text_request_counters_free(submission.hardware_counters);
     loom_serve_text_http_answer_error(
         &service->lifecycle, claim, receipt, LOOM_SERVICE_WORK_FAILED,
         LOOM_SERVE_HTTP_STATUS_SERVICE_UNAVAILABLE, status,
@@ -464,6 +520,113 @@ static iree_host_size_t loom_serve_text_limit_rotation(
   return crossed ? excluded : next;
 }
 
+// Spans of the epoch that one submission advances.
+static iree_host_size_t loom_serve_text_submission_begin(
+    const loom_serve_text_service_t* service) {
+  return service->scheduling.schedule_mode == LOOM_SERVICE_TEXT_SCHEDULE_PACKED
+             ? 0
+             : service->epoch.cursor;
+}
+
+static iree_host_size_t loom_serve_text_submission_end(
+    const loom_serve_text_service_t* service) {
+  return service->scheduling.schedule_mode == LOOM_SERVICE_TEXT_SCHEDULE_PACKED
+             ? service->epoch.count
+             : service->epoch.cursor + 1;
+}
+
+static loom_serve_text_request_counters_t* loom_serve_text_span_counters(
+    const loom_serve_text_service_t* service, iree_host_size_t span_ordinal) {
+  return service->sessions[service->epoch.spans[span_ordinal].row_index]
+      ->request.hardware_counters;
+}
+
+// Installs the counters selected by a request that the next submission
+// advances. One epoch can write only one request's counters.
+static void loom_serve_text_begin_counters(loom_serve_text_service_t* service) {
+  service->epoch_counters = NULL;
+  if (!service->request_counters) {
+    return;
+  }
+  const iree_host_size_t end = loom_serve_text_submission_end(service);
+  for (iree_host_size_t i = loom_serve_text_submission_begin(service); i < end;
+       ++i) {
+    loom_serve_text_request_counters_t* counters =
+        loom_serve_text_span_counters(service, i);
+    if (loom_serve_text_request_counters_match(counters,
+                                               service->epoch.prefill[i])) {
+      service->epoch_counters = counters;
+      loom_serve_text_request_counters_begin_submission(counters);
+      return;
+    }
+  }
+}
+
+static void loom_serve_text_end_counters(
+    loom_serve_text_service_t* service,
+    const loom_serve_text_continuation_t* continuation, bool submitted) {
+  if (service->epoch_counters) {
+    loom_serve_text_request_counters_end_submission(service->epoch_counters);
+  }
+  if (!submitted) {
+    service->epoch_counters = NULL;
+    return;
+  }
+  if (!service->request_counters) {
+    return;
+  }
+  // The continuation borrows planning storage that the next epoch reuses.
+  const bool packed =
+      service->scheduling.schedule_mode == LOOM_SERVICE_TEXT_SCHEDULE_PACKED;
+  const iree_host_size_t end = loom_serve_text_submission_end(service);
+  for (iree_host_size_t i = loom_serve_text_submission_begin(service); i < end;
+       ++i) {
+    loom_serve_text_request_counters_t* counters =
+        loom_serve_text_span_counters(service, i);
+    if (counters) {
+      loom_serve_text_request_counters_issue_epochs(
+          counters,
+          loom_serve_text_epoch_count_phase(
+              &service->epoch, packed ? continuation : NULL, i,
+              loom_serve_text_request_counters_report(counters)->prefill));
+    }
+  }
+}
+
+// Collects the counters of a completed submission covering spans
+// [begin, end) of the epoch.
+static void loom_serve_text_complete_counters(
+    loom_serve_text_service_t* service, iree_host_size_t begin,
+    iree_host_size_t end) {
+  if (!service->request_counters) {
+    return;
+  }
+  const loom_serve_text_request_counters_t* collected = service->epoch_counters;
+  service->epoch_counters = NULL;
+  for (iree_host_size_t i = begin; i < end; ++i) {
+    loom_serve_text_request_counters_t* counters =
+        loom_serve_text_span_counters(service, i);
+    const bool prefill = service->epoch.prefill[i];
+    const loom_serve_text_result_t* result = &service->epoch.results[i];
+    // The prompt ended in the first device epoch and the second one decoded.
+    const bool mixed_phases =
+        prefill && result->consumed_count > result->known_count;
+    if (loom_serve_text_request_counters_match(counters, prefill)) {
+      if (counters == collected) {
+        loom_serve_text_request_counters_complete_epochs(
+            counters, /*shared=*/end - begin > 1, mixed_phases);
+      } else {
+        loom_serve_text_request_counters_skip_epochs(counters,
+                                                     /*mixed_phases=*/false);
+      }
+    } else if (mixed_phases && loom_serve_text_request_counters_match(
+                                   counters, /*prefill=*/false)) {
+      loom_serve_text_request_counters_skip_epochs(counters,
+                                                   /*mixed_phases=*/true);
+    }
+  }
+}
+
 // Tries one already accepted model submission. Transient denial is scheduler
 // state; terminal capacity means no installed wake can make this invocation
 // fit and retains the ordinary execution-error contract.
@@ -474,10 +637,16 @@ static iree_status_t loom_serve_text_try_submit_epoch(
   loom_runtime_residency_admission_t admission;
   const bool encodes =
       service->scheduling.model_mode == LOOM_SERVE_TEXT_MODE_ENCODE;
-  IREE_RETURN_IF_ERROR(loom_serve_text_epoch_try_submit(
+  loom_serve_text_begin_counters(service);
+  const iree_status_t status = loom_serve_text_epoch_try_submit(
       service->model, service->scheduling.schedule_mode, &service->epoch,
       continuation, &admission, encodes ? &service->capture : NULL,
-      &service->completion.frontier));
+      &service->completion.frontier);
+  loom_serve_text_end_counters(
+      service, continuation,
+      iree_status_is_ok(status) &&
+          admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_ACQUIRED);
+  IREE_RETURN_IF_ERROR(status);
   if (admission == LOOM_RUNTIME_RESIDENCY_ADMISSION_CAPACITY) {
     return iree_make_status(IREE_STATUS_RESOURCE_EXHAUSTED,
                             "model residency is waiting for capacity");
@@ -613,6 +782,11 @@ static void loom_serve_text_publish_epoch(loom_serve_text_service_t* service,
       if (session->request.input.offset == session->request.input.count) {
         if (session->mode == LOOM_SERVE_TEXT_MODE_GENERATE) {
           session->request.phase = LOOM_SERVE_TEXT_REQUEST_DECODE;
+        }
+        if (loom_serve_text_request_counters_match(
+                session->request.hardware_counters, /*prefill=*/true)) {
+          loom_serve_text_request_counters_finish_phase(
+              session->request.hardware_counters);
         }
       }
     }
@@ -755,10 +929,16 @@ static iree_status_t loom_serve_text_complete_epoch(
                               service->lifecycle.name.size);
   IREE_TRACE(loom_service_telemetry_trace(&service->lifecycle.telemetry, z0));
   IREE_TRACE_ZONE_APPEND_VALUE_I64(z0, service->epoch.start.serial);
+  const bool packed =
+      service->scheduling.schedule_mode == LOOM_SERVICE_TEXT_SCHEDULE_PACKED;
+  const iree_host_size_t first_span = packed ? 0 : service->epoch.cursor;
   IREE_RETURN_AND_END_ZONE_IF_ERROR(
       z0,
       loom_serve_text_epoch_complete(
           service->model, service->scheduling.schedule_mode, &service->epoch));
+  loom_serve_text_complete_counters(
+      service, first_span,
+      packed ? service->epoch.count : service->epoch.cursor);
   if (iree_any_bit_set(flags, LOOM_RUNTIME_SERVICE_FLAG_STOPPING)) {
     if (service->scheduling.schedule_mode !=
         LOOM_SERVICE_TEXT_SCHEDULE_PACKED) {
@@ -774,12 +954,15 @@ static iree_status_t loom_serve_text_complete_epoch(
     // The first span established this cohort's complete logical reservation
     // and working set. Completion and the next isolated submission share one
     // serialized owner turn, so no capacity-changing actor can interleave.
-    IREE_RETURN_AND_END_ZONE_IF_ERROR(
-        z0, loom_serve_text_epoch_submit(
-                service->model, service->scheduling.schedule_mode,
-                &service->epoch, NULL, NULL, &service->completion.frontier));
-    const iree_status_t status =
-        loom_serve_text_await_work(service, TEXT_WORK_EPOCH);
+    loom_serve_text_begin_counters(service);
+    iree_status_t status = loom_serve_text_epoch_submit(
+        service->model, service->scheduling.schedule_mode, &service->epoch,
+        NULL, NULL, &service->completion.frontier);
+    loom_serve_text_end_counters(service, /*continuation=*/NULL,
+                                 iree_status_is_ok(status));
+    if (iree_status_is_ok(status)) {
+      status = loom_serve_text_await_work(service, TEXT_WORK_EPOCH);
+    }
     IREE_RETURN_AND_END_ZONE(z0, status);
   }
   loom_serve_text_publish_epoch(service, /*complete_group=*/true);
@@ -1005,6 +1188,7 @@ iree_status_t loom_serve_text_service_allocate(
                     .diagnostic_sink = options->diagnostic_sink},
       .max_sessions = options->max_sessions,
       .default_max_tokens = options->default_max_tokens,
+      .request_counters = options->request_counters,
       .pending = {.capacity = options->pending_capacity,
                   .admission = {.budget = options->admission_overtakes}},
       .cache = {.capacity = options->session_cache_capacity},

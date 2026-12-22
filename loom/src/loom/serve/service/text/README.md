@@ -228,6 +228,15 @@ uses independent scratch and can overlap another row's output task. Translation
 failure discards the incomplete staged response, invalidates canonical reuse,
 and publishes the terminal protocol error.
 
+A request can own [hardware counters](request_counters.h) for its prefill or
+decode phase. They move from the receipt to the admitted row like the other
+request resources. Before an epoch that advances the phase, the service asks the
+model to substitute recordings that surround each stage with a capture interval;
+it restores the ordinary recordings when the submission returns and reads the
+results when the epoch completes. The ordinary recordings are never changed, and
+an epoch without a counted request takes no additional step. One epoch writes
+the counters of one request.
+
 Generated function calls form one completed transaction. Source parsing and
 canonical history formatting must both succeed before the owned
 [tool-call table](tool_calls.h) is published. It retains decoded names,

@@ -61,6 +61,7 @@ above remain the ordinary entry point on every platform.
 | `--held_requests=N` | `-1` | Closed-gate holding credit; `-1` selects half the connection limit, `0` rejects rather than holds. |
 | `--request_body_bytes=N` | `8388608` | Maximum HTTP body bytes per connection. |
 | `--heartbeat_ms=N` | `1000` | Interval in milliseconds between periodic samples in model history. With `0`, periodic sampling stops and counters continue to advance. |
+| `--request_counters=bool` | `false` | Let text requests [count hardware events](workflows/observe-model-server.md#count-hardware-events-of-one-request) of their prefill or decode phase. Counting fixes the device clocks for that phase and can include other users of the device. |
 | `--workspace_idle_ms=N` | `0` | Trim reusable command-workspace backing after the pool's last workspace allocation retires and stays idle for this interval; `0` disables expiry. |
 | `--parameter_idle_ms=N` | `0` | Deactivate unpinned elastic model weights after this idle interval; `0` disables expiry. Sessions and KV/prefix history survive. |
 | `--pool_backing=elastic\|fixed` | `elastic` | Shared demand-committed parameter/state/workspace slabs or eagerly backed retained storage. |

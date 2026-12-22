@@ -161,6 +161,19 @@ TEST(TextEpochTest, ContinuationMixesPromptTailsAndBoundedVerifiers) {
   EXPECT_EQ(next.spans[2].input_offset, 32u);
   EXPECT_EQ(next.spans[2].media, &media);
   EXPECT_EQ(next.output_limits[2], 0);
+  // The third row reads its last prompt token and then decodes; the fourth one
+  // takes no part in the second epoch.
+  const iree_host_size_t prefill_epochs[] = {2, 0, 1, 0};
+  const iree_host_size_t decode_epochs[] = {0, 2, 1, 1};
+  for (iree_host_size_t i = 0; i < IREE_ARRAYSIZE(scheduled); ++i) {
+    SCOPED_TRACE(i);
+    EXPECT_EQ(loom_serve_text_epoch_count_phase(&epoch, &next, i, true),
+              prefill_epochs[i]);
+    EXPECT_EQ(loom_serve_text_epoch_count_phase(&epoch, &next, i, false),
+              decode_epochs[i]);
+    EXPECT_EQ(loom_serve_text_epoch_count_phase(&epoch, nullptr, i, true),
+              epoch.prefill[i] ? 1u : 0u);
+  }
 
   options.packing_mode = LOOM_SERVICE_TEXT_PACKING_SEPARATE;
   loom_serve_text_epoch_prepare(&options, rows, 13, &plan, scheduled, &epoch,

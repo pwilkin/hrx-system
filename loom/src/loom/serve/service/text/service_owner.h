@@ -18,6 +18,7 @@
 #include "loom/serve/service/text/lifecycle.h"
 #include "loom/serve/service/text/pending_queue.h"
 #include "loom/serve/service/text/request.h"
+#include "loom/serve/service/text/request_counters.h"
 #include "loom/serve/service/text/scheduling_quantum.h"
 #include "loom/serve/service/text/service.h"
 #include "loom/serve/service/text/service_capacity.h"
@@ -112,6 +113,10 @@ struct loom_serve_text_service_t {
   loom_serve_text_preparation_t preparation;
   // Retained cohort inputs and feedback through response CPU release.
   loom_serve_text_epoch_t epoch;
+  // Accepts requests that select hardware counters.
+  bool request_counters;
+  // Counters of the submitted epoch, borrowed from its request, or NULL.
+  loom_serve_text_request_counters_t* epoch_counters;
   // Independent known-input output bytes retained through response CPU release.
   loom_serve_text_capture_snapshot_t* capture;
   // One delivery receipt retaining validated names through device readiness.

@@ -810,6 +810,7 @@ static iree_status_t loom_serve_text_registration_prepare(
         .admission_overtakes = text->admission_overtakes,
         .scheduling_quantum = configuration->scheduling_quantum,
         .heartbeat_interval = registration->options->heartbeat_interval,
+        .request_counters = registration->options->request_counters,
         .schedule_mode = LOOM_SERVICE_TEXT_SCHEDULE_PACKED,
         .packing_mode = LOOM_SERVICE_TEXT_PACKING_MIXED,
         .continuation_epochs = text->continuation_epochs,

@@ -413,8 +413,24 @@ request completing in one group reports zero `predicted_ms` and zero decode
 rate. Unknown speculative proposal counts omit both draft fields instead of
 reporting zero.
 
-Future device-side observability uses additional fields with explicit device
+Device-side observability uses additional fields with explicit device
 semantics. It does not redefine these request-observed compatibility values.
+
+`X-Loom-Counters: PHASE=NAME[,NAME...]` counts hardware events around the
+`prefill` or `decode` work of one chat or completion request. The response then
+carries `hardware_counters` after `timings`, in the same place: the complete
+response, or the usage chunk of a stream. The server must run with
+`--request_counters`. [Count hardware events of one
+request](workflows/observe-model-server.md#count-hardware-events-of-one-request)
+describes the fields and their limits. A request that names counters never runs
+silently without them; it is rejected before admission instead:
+
+| Status | Reason |
+| --- | --- |
+| 400 | The header is malformed, the device lacks a counter, or it cannot count the selection together. |
+| 403 | The server runs without `--request_counters`. |
+| 501 | The device has no counters. |
+| 503 | Another process controls something that the counters require, such as the device clocks. |
 
 `temperature`, `top_p`, `top_k` and `seed` are numeric request fields interpreted
 by the model's source policy. Omission uses source-defined deployment defaults;

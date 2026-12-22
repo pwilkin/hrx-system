@@ -263,6 +263,8 @@ typedef struct loom_serve_text_submission_t {
   iree_byte_sequence_t* body;
   // Optional session name borrowing the consumer's header or selector storage.
   iree_string_view_t name;
+  // Optional owned hardware counters of the request.
+  struct loom_serve_text_request_counters_t* hardware_counters;
 } loom_serve_text_submission_t;
 
 #ifdef __cplusplus

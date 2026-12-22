@@ -67,3 +67,57 @@ iree_status_t loom_serve_text_response_timings(
   }
   return iree_string_builder_append_cstring(output, "}");
 }
+
+iree_status_t loom_serve_text_response_hardware_counters(
+    const loom_serve_text_response_t* response, iree_string_builder_t* output) {
+  const loom_serve_text_hardware_counters_t* counters =
+      response->hardware_counters;
+  if (!counters) {
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(
+      iree_string_builder_append_cstring(output, ",\"hardware_counters\":"));
+  loom_output_stream_t stream;
+  loom_output_stream_for_builder(output, &stream);
+  loom_json_object_writer_t object;
+  IREE_RETURN_IF_ERROR(loom_json_object_begin(&stream, &object));
+  IREE_RETURN_IF_ERROR(loom_json_object_write_string_field(
+      &object, IREE_SV("phase"),
+      counters->prefill ? IREE_SV("prefill") : IREE_SV("decode")));
+  IREE_RETURN_IF_ERROR(loom_json_object_write_host_size_field(
+      &object, IREE_SV("epochs"), counters->epoch_count));
+  IREE_RETURN_IF_ERROR(loom_json_object_write_host_size_field(
+      &object, IREE_SV("submissions"), counters->result.interval_count));
+  IREE_RETURN_IF_ERROR(loom_json_object_write_host_size_field(
+      &object, IREE_SV("skipped_submissions"),
+      counters->skipped_submission_count));
+  if (counters->failure != IREE_STATUS_OK) {
+    IREE_RETURN_IF_ERROR(loom_json_object_write_string_field(
+        &object, IREE_SV("failure"),
+        iree_make_cstring_view(iree_status_code_string(counters->failure))));
+  }
+  IREE_RETURN_IF_ERROR(
+      loom_json_object_begin_field(&object, IREE_SV("counters")));
+  IREE_RETURN_IF_ERROR(
+      loom_counter_capture_write_counters_json(&counters->result, &stream));
+  IREE_RETURN_IF_ERROR(
+      loom_json_object_begin_field(&object, IREE_SV("warnings")));
+  loom_json_array_writer_t warnings;
+  IREE_RETURN_IF_ERROR(loom_json_array_begin(&stream, &warnings));
+  if (counters->skipped_submission_count || counters->failure) {
+    IREE_RETURN_IF_ERROR(
+        loom_json_array_write_string_element(&warnings, IREE_SV("incomplete")));
+  }
+  if (counters->shared_epochs) {
+    IREE_RETURN_IF_ERROR(loom_json_array_write_string_element(
+        &warnings, IREE_SV("shared_epochs")));
+  }
+  if (counters->mixed_phases) {
+    IREE_RETURN_IF_ERROR(loom_json_array_write_string_element(
+        &warnings, IREE_SV("mixed_phases")));
+  }
+  IREE_RETURN_IF_ERROR(
+      loom_counter_capture_write_warnings_json(&counters->result, &warnings));
+  IREE_RETURN_IF_ERROR(loom_json_array_end(&warnings));
+  return loom_json_object_end(&object);
+}

@@ -76,6 +76,7 @@ void loom_serve_text_session_release_request(
   iree_status_t work_status = session->request.failure;
   iree_status_t delivery_status = session->request.publication.failure;
   loom_serve_text_media_request_free(session->request.media);
+  loom_serve_text_request_counters_free(session->request.hardware_counters);
   loom_serve_text_decoder_end(&session->decoder);
   loom_serve_text_chat_deinitialize(&session->request.chat);
   loom_serve_text_sequence_deinitialize(&session->request.sequence);
@@ -121,6 +122,8 @@ static loom_serve_text_response_t loom_serve_text_response_metadata(
                                 session->request.input.count,
                 .cached_tokens = session->request.retained_count,
                 .output_tokens = session->request.output_count},
+      .hardware_counters = loom_serve_text_request_counters_report(
+          session->request.hardware_counters),
       .timings = {
           .queue_duration = session->request.queue_duration,
           .prompt_duration =

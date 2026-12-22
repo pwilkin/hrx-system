@@ -13,6 +13,7 @@
 #include "loom/runtime/execution/execution.h"
 #include "loom/runtime/parameter/weights.h"
 #include "loom/runtime/program/compilation.h"
+#include "loom/runtime/program/module.h"
 #include "loom/runtime/program/sources.h"
 #include "loom/runtime/program/variant_pool.h"
 #include "loom/runtime/storage/memory.h"
@@ -80,6 +81,24 @@ void loom_serve_text_variant_free(loom_serve_text_variant_t* variant);
 // Borrowed immutable terminal compilation evidence, retained with the variant.
 const loom_runtime_compilation_report_t* loom_serve_text_variant_report(
     const loom_serve_text_variant_t* variant);
+
+// Records stage |stage_index| of the selected native stages again, inside one
+// interval of |capture_set|. The result range is one more binding following the
+// stage's own. The recording retains its executables and parameter roots, so
+// the caller releases it before the model retires. Fails when the selected
+// variant was released, because its compiled stages are gone.
+iree_status_t loom_serve_text_model_record_captured_stage(
+    loom_serve_text_model_t* model, iree_host_size_t stage_index,
+    iree_hal_capture_set_t* capture_set,
+    iree_hal_command_buffer_t** out_command);
+
+// Replaces stage recordings during following submissions; zero restores them.
+void loom_serve_text_model_set_capture(loom_serve_text_model_t* model,
+                                       loom_runtime_module_capture_t capture);
+
+// Borrows the queue family that executes every native stage.
+const iree_hal_queue_family_t* loom_serve_text_model_dispatch_family(
+    const loom_serve_text_model_t* model);
 
 typedef enum loom_serve_text_mode_e {
   // Tokenizer/chat policy and optional local token prediction.

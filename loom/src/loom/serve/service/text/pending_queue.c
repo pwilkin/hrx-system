@@ -103,6 +103,7 @@ void loom_serve_text_pending_queue_push(
       .protocol = protocol,
       .body = submission.body,
       .name = submission.name,
+      .hardware_counters = submission.hardware_counters,
       .checkpoint = checkpoint,
       .receipt = receipt,
   };
@@ -322,6 +323,7 @@ iree_status_t loom_serve_text_pending_queue_admit(
   session->request.chat = request.chat;
   session->request.sequence = request.sequence;
   session->request.media = request.media;
+  session->request.hardware_counters = request.hardware_counters;
   session->request.phase = LOOM_SERVE_TEXT_REQUEST_PREFILL;
   session->request.input.count = input_count;
   session->request.input.origin = input_origin;

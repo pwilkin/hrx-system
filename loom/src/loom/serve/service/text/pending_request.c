@@ -65,6 +65,8 @@ static loom_serve_text_preparation_t loom_serve_text_pending_request_release(
       loom_serve_text_media_request_take_preparation(request->media);
   loom_serve_text_media_request_free(request->media);
   request->media = NULL;
+  loom_serve_text_request_counters_free(request->hardware_counters);
+  request->hardware_counters = NULL;
   loom_serve_text_chat_deinitialize(&request->chat);
   loom_serve_text_sequence_deinitialize(&request->sequence);
   iree_byte_sequence_release(request->body);

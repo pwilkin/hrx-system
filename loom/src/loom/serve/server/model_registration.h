@@ -21,6 +21,8 @@ typedef struct loom_serve_model_registration_options_t {
   loom_runtime_device_group_t* device_group;
   // Nonnegative periodic observation interval; zero disables periodic samples.
   iree_duration_t heartbeat_interval;
+  // Lets text requests select hardware counters with X-Loom-Counters.
+  bool request_counters;
   // Optional trusted host observation of settled request failures.
   loom_service_request_diagnostic_sink_t diagnostic_sink;
 } loom_serve_model_registration_options_t;

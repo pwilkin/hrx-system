@@ -13,6 +13,7 @@
 #include "loom/serve/service/text/media_projector.h"
 #include "loom/serve/service/text/pending_continuation.h"
 #include "loom/serve/service/text/request.h"
+#include "loom/serve/service/text/request_counters.h"
 #include "loom/serve/service/text/sequence.h"
 #include "loom/serve/service/text/sink.h"
 
@@ -49,6 +50,8 @@ typedef struct loom_serve_text_pending_request_t {
   iree_host_size_t session_prefix_count;
   // Owned projected image occurrences, transferred to the admitted session.
   loom_serve_text_media_request_t* media;
+  // Owned hardware counters, transferred to the admitted session, or NULL.
+  loom_serve_text_request_counters_t* hardware_counters;
   // Continuation state protected before producing independent image output.
   loom_serve_text_pending_continuation_t continuation;
   // Following an active prefill borrows no endpoint or execution row.

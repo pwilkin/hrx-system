@@ -390,6 +390,7 @@ loom_cc_library(
         "drafted_service_test.cc",
         "epoch_upload_test.cc",
         "model_instance.h",
+        "request_counters_service_test.cc",
         "response_service_test.cc",
         "service_capacity_test.cc",
         "source_execution_test.cc",
@@ -404,6 +405,7 @@ loom_cc_library(
         ":capture",
         ":epoch_upload",
         ":model",
+        ":request_counters",
         ":session",
         ":source_service_fixture",
         ":storage",
@@ -606,6 +608,7 @@ loom_cc_library(
     deps = [
         ":chat_fields",
         ":tool_schemas",
+        "//loom/src/loom/runtime/command:counter_capture",
         "//loom/src/loom/runtime/program",
         "//loom/src/loom/runtime/program:input",
         "//loom/src/loom/serve/service:reasoning",
@@ -880,6 +883,7 @@ loom_cc_library(
         "//loom/binding/c:loomc",
         "//loom/src/loom/runtime/device",
         "//loom/src/loom/runtime/execution",
+        "//loom/src/loom/runtime/execution:dispatch",
         "//loom/src/loom/runtime/execution:retirement",
         "//loom/src/loom/runtime/execution:workspace",
         "//loom/src/loom/runtime/host",
@@ -1083,6 +1087,7 @@ loom_cc_library(
         ":media_projector",
         ":model",
         ":prefix_cache",
+        ":request_counters",
         ":sequence",
         ":sink",
         "//loom/src/loom/runtime/host:clock",
@@ -1343,6 +1348,35 @@ loom_cc_library(
 )
 
 loom_cc_library(
+    name = "request_counters",
+    srcs = ["request_counters.c"],
+    hdrs = ["request_counters.h"],
+    visibility = ["//visibility:private"],
+    deps = [
+        ":chat",
+        ":model",
+        "//loom/src/loom/runtime/command:counter_capture",
+        "//loom/src/loom/runtime/device",
+        "//loom/src/loom/runtime/execution:dispatch",
+        "//loom/src/loom/runtime/program:module",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+    ],
+)
+
+loom_cc_test(
+    name = "request_counters_test",
+    srcs = ["request_counters_test.cc"],
+    deps = [
+        ":chat",
+        ":request_counters",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+loom_cc_library(
     name = "pending_request",
     srcs = ["pending_request.c"],
     hdrs = ["pending_request.h"],
@@ -1355,6 +1389,7 @@ loom_cc_library(
         ":media_projector",
         ":model",
         ":pending_continuation",
+        ":request_counters",
         ":schedule",
         ":sequence",
         ":sink",
@@ -1445,6 +1480,7 @@ loom_cc_library(
         ":pending_request",
         ":prefix_cache",
         ":reconfiguration",
+        ":request_counters",
         ":scheduling_quantum",
         ":sequence",
         ":session",

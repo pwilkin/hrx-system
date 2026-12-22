@@ -7,6 +7,7 @@
 #include "loom/serve/service/text/variant.h"
 
 #include "loom/runtime/program/stage_set.h"
+#include "loom/serve/service/text/model_instance.h"
 #include "loomc/iree.h"
 
 struct loom_serve_text_variant_t {
@@ -57,6 +58,10 @@ void loom_serve_text_variant_free(loom_serve_text_variant_t* variant) {
   if (!variant) {
     return;
   }
+  if (variant->stages && variant->owner->selected_stages == variant->stages) {
+    variant->owner->selected_stages = NULL;
+    variant->owner->selected_stage_count = 0;
+  }
   for (iree_host_size_t i = 0; i < variant->stage_count; ++i) {
     loom_serve_text_stage_t* stage = &variant->stages[i];
     iree_hal_command_buffer_release(stage->command);
@@ -83,8 +88,11 @@ iree_status_t loom_serve_text_variant_bind(
     return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                             "variant is not ready for this model");
   }
-  return loom_runtime_module_bind_stages(module, variant->stage_count,
-                                         variant->bindings);
+  IREE_RETURN_IF_ERROR(loom_runtime_module_bind_stages(
+      module, variant->stage_count, variant->bindings));
+  owner->selected_stages = variant->stages;
+  owner->selected_stage_count = variant->stage_count;
+  return iree_ok_status();
 }
 
 static void loom_serve_text_variant_recorded(void* user_data,

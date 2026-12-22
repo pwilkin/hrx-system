@@ -462,6 +462,24 @@ iree_host_size_t loom_serve_text_epoch_prepare(
   return next_row;
 }
 
+iree_host_size_t loom_serve_text_epoch_count_phase(
+    const loom_serve_text_epoch_t* epoch,
+    const loom_serve_text_continuation_t* continuation,
+    iree_host_size_t span_ordinal, bool prefill) {
+  iree_host_size_t count = epoch->prefill[span_ordinal] == prefill ? 1 : 0;
+  const iree_host_size_t next_count =
+      continuation ? continuation->span_count : 0;
+  for (iree_host_size_t i = 0; i < next_count; ++i) {
+    if (continuation->spans[i].row_index ==
+        epoch->spans[span_ordinal].row_index) {
+      // Only speculative spans carry an output credit.
+      const bool continues_prefill = continuation->output_limits[i] == 0;
+      return count + (continues_prefill == prefill ? 1 : 0);
+    }
+  }
+  return count;
+}
+
 iree_status_t loom_serve_text_epoch_try_submit(
     loom_serve_text_model_t* model, loom_service_text_schedule_mode_t mode,
     const loom_serve_text_epoch_t* epoch,

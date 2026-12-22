@@ -1975,6 +1975,8 @@ iree_status_t loom_serve_text_chat_usage(
   IREE_RETURN_IF_ERROR(
       iree_string_builder_append_cstring(output, ",\"timings\":"));
   IREE_RETURN_IF_ERROR(loom_serve_text_response_timings(response, output));
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_response_hardware_counters(response, output));
   return iree_string_builder_append_cstring(output, "}\n\n");
 }
 
@@ -2014,5 +2016,7 @@ iree_status_t loom_serve_text_chat_response(
   IREE_RETURN_IF_ERROR(
       iree_string_builder_append_cstring(output, ",\"timings\":"));
   IREE_RETURN_IF_ERROR(loom_serve_text_response_timings(response, output));
+  IREE_RETURN_IF_ERROR(
+      loom_serve_text_response_hardware_counters(response, output));
   return iree_string_builder_append_cstring(output, "}");
 }

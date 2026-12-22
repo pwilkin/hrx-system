@@ -383,6 +383,8 @@ static iree_status_t loom_serve_text_load_link(loom_serve_text_load_t* load) {
   for (iree_host_size_t i = 0; i < model->stage_count; ++i) {
     model->stage_bindings[i] = loom_serve_text_stage_binding(&model->stages[i]);
   }
+  model->selected_stages = model->stages;
+  model->selected_stage_count = model->stage_count;
   const loom_runtime_module_workspace_t workspace = {
       .self = model->residency, .reserve = loom_serve_text_reserve_commands};
   IREE_RETURN_IF_ERROR(loom_serve_text_control_initialize(
@@ -898,8 +900,45 @@ iree_status_t loom_serve_text_model_select_variant(
     return loom_serve_text_variant_bind(variant, model,
                                         model->control.native_module);
   }
-  return loom_runtime_module_bind_stages(
-      model->control.native_module, model->stage_count, model->stage_bindings);
+  IREE_RETURN_IF_ERROR(loom_runtime_module_bind_stages(
+      model->control.native_module, model->stage_count, model->stage_bindings));
+  model->selected_stages = model->stages;
+  model->selected_stage_count = model->stage_count;
+  return iree_ok_status();
+}
+
+iree_status_t loom_serve_text_model_record_captured_stage(
+    loom_serve_text_model_t* model, iree_host_size_t stage_index,
+    iree_hal_capture_set_t* capture_set,
+    iree_hal_command_buffer_t** out_command) {
+  if (stage_index >= model->selected_stage_count) {
+    return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
+                            "compiled stage %" PRIhsz
+                            " is no longer available for recording",
+                            stage_index);
+  }
+  const loom_serve_text_stage_t* stage = &model->selected_stages[stage_index];
+  const iree_hal_queue_family_t* queue_family =
+      loom_serve_text_model_dispatch_family(model);
+  const loom_runtime_dispatch_t* dispatch =
+      loom_runtime_jit_stage_dispatch(stage->compiled);
+  if (dispatch) {
+    return loom_runtime_dispatch_record_captured(
+        dispatch, queue_family, model->command_mode, capture_set, out_command);
+  }
+  return loom_runtime_jit_stage_record_captured(
+      stage->compiled, queue_family, model->command_mode, capture_set,
+      stage->fixed_buffers, out_command);
+}
+
+void loom_serve_text_model_set_capture(loom_serve_text_model_t* model,
+                                       loom_runtime_module_capture_t capture) {
+  loom_runtime_module_set_capture(model->control.native_module, capture);
+}
+
+const iree_hal_queue_family_t* loom_serve_text_model_dispatch_family(
+    const loom_serve_text_model_t* model) {
+  return iree_hal_queue_family(model->dispatch);
 }
 
 loom_serve_text_row_t* loom_serve_text_model_row(loom_serve_text_model_t* model,
