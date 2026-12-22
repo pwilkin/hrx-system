@@ -30,6 +30,8 @@ typedef struct loom_runtime_module_t {
   loom_runtime_stage_t* stages;
   // Model-side reservation, consulted only when publishing a stage table.
   loom_runtime_module_workspace_t workspace;
+  // Optional replacement of stage recordings while an owner measures them.
+  loom_runtime_module_capture_t capture;
   // Private high-water requirement of the currently bound, ordered stages.
   iree_hal_pool_reservation_request_t workspace_requirement;
   // Copied descriptors borrowing stable host feedback storage.
@@ -54,6 +56,12 @@ void loom_runtime_module_bind_feedback(iree_vm_module_t* base,
                                        iree_byte_span_t destination) {
   loom_runtime_module_t* module = (loom_runtime_module_t*)base;
   module->feedback[slot] = destination;
+}
+
+void loom_runtime_module_set_capture(iree_vm_module_t* base,
+                                     loom_runtime_module_capture_t capture) {
+  loom_runtime_module_t* module = (loom_runtime_module_t*)base;
+  module->capture = capture;
 }
 
 void loom_runtime_module_clear_stages(iree_vm_module_t* base) {
@@ -140,9 +148,18 @@ static iree_status_t loom_runtime_module_execute(
     }
   }
   if (iree_status_is_ok(status)) {
-    const iree_hal_buffer_binding_table_t table = {
+    iree_hal_buffer_binding_table_t table = {
         stage->binding_count + has_workspace, bindings};
-    if (stage->dispatch) {
+    iree_hal_command_buffer_t* captured = NULL;
+    if (module->capture.select) {
+      module->capture.select(module->capture.self, index, stage, &captured,
+                             &bindings[table.count]);
+    }
+    if (captured) {
+      ++table.count;
+      status = loom_runtime_execution_execute(module->execution, captured,
+                                              table, out_value);
+    } else if (stage->dispatch) {
       iree_hal_buffer_ref_t* scratch =
           (iree_hal_buffer_ref_t*)((uint8_t*)params->execution.process_storage +
                                    module->descriptor.process_storage_size -
@@ -378,7 +395,7 @@ iree_status_t loom_runtime_module_create(const iree_hal_vm_types_t* types,
                  .callable_type_count = export_count},
   };
   module->descriptor.process_storage_size =
-      (options.binding_capacity + 1) * sizeof(iree_hal_buffer_binding_t) +
+      (options.binding_capacity + 2) * sizeof(iree_hal_buffer_binding_t) +
       options.binding_capacity * sizeof(iree_hal_buffer_ref_t);
   iree_status_t status = iree_allocator_malloc(
       host_allocator, export_count * 16, (void**)&module->names);

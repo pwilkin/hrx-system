@@ -113,3 +113,71 @@ iree_status_t loom_runtime_dispatch_issue(
       (iree_hal_buffer_ref_list_t){dispatch->binding_count, scratch},
       out_value);
 }
+
+iree_status_t loom_runtime_dispatch_record_captured(
+    const loom_runtime_dispatch_t* dispatch,
+    const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode, iree_hal_capture_set_t* capture_set,
+    iree_hal_command_buffer_t** out_command) {
+  iree_hal_buffer_ref_t* bindings = NULL;
+  if (dispatch->binding_count) {
+    IREE_RETURN_IF_ERROR(iree_allocator_malloc_array(
+        dispatch->host_allocator, dispatch->binding_count, sizeof(*bindings),
+        (void**)&bindings));
+  }
+  for (uint16_t i = 0; i < dispatch->binding_count; ++i) {
+    bindings[dispatch->bindings[i]] = iree_hal_make_indirect_buffer_ref(
+        /*buffer_slot=*/i, /*offset=*/0, IREE_HAL_WHOLE_BUFFER);
+  }
+  iree_hal_command_buffer_t* command = NULL;
+  iree_status_t status = iree_hal_command_buffer_create(
+      queue_family, mode, IREE_HAL_COMMAND_CATEGORY_DISPATCH,
+      dispatch->binding_count + 1, &command);
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_command_buffer_begin(command);
+  }
+  if (iree_status_is_ok(status)) {
+    const iree_hal_barrier_t acquire = {
+        .source_stage_mask = IREE_HAL_EXECUTION_STAGE_COMMAND_ISSUE,
+        .target_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+        .flags = IREE_HAL_BARRIER_FLAG_ACQUIRE_SYSTEM_SCOPE,
+    };
+    status = iree_hal_command_buffer_barrier(command, &acquire);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_command_buffer_begin_capture(
+        command, capture_set,
+        iree_hal_make_indirect_buffer_ref(
+            dispatch->binding_count, /*offset=*/0,
+            iree_hal_capture_set_info(capture_set)->result_length),
+        IREE_HAL_CAPTURE_FLAG_NONE);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_command_buffer_dispatch(
+        command, dispatch->executable, dispatch->function, dispatch->config,
+        iree_const_byte_span_empty(),
+        (iree_hal_buffer_ref_list_t){dispatch->binding_count, bindings},
+        IREE_HAL_DISPATCH_FLAG_NONE);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_command_buffer_end_capture(command);
+  }
+  if (iree_status_is_ok(status)) {
+    const iree_hal_barrier_t release = {
+        .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+        .target_stage_mask = IREE_HAL_EXECUTION_STAGE_COMMAND_RETIRE,
+        .flags = IREE_HAL_BARRIER_FLAG_RELEASE_SYSTEM_SCOPE,
+    };
+    status = iree_hal_command_buffer_barrier(command, &release);
+  }
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_command_buffer_end(command);
+  }
+  iree_allocator_free(dispatch->host_allocator, bindings);
+  if (iree_status_is_ok(status)) {
+    *out_command = command;
+  } else {
+    iree_hal_command_buffer_release(command);
+  }
+  return status;
+}

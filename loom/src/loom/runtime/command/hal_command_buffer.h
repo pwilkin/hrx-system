@@ -44,13 +44,17 @@ typedef struct loom_cmd_program_hal_entry_t {
 // workspace, and orders successive ranges with semaphores. Each recording
 // acquires external writes, including grids, before its first command and
 // releases its writes after the last.
-// Captures require queue-family command timestamps and transfer-writable
+// Timestamps require queue-family command timestamps and transfer-writable
 // targets. A rebindable target also requires indirect command timestamps.
+// A non-NULL |capture_set| surrounds the selected commands with one capture
+// interval, which requires queue-family command captures. Its result goes to an
+// additional binding following the program's rebindable slots. The caller binds
+// a range that satisfies the set's requirements for every execution.
 iree_status_t loom_cmd_program_hal_command_buffer_create(
     const iree_hal_queue_family_t* queue_family,
     iree_hal_command_buffer_mode_t mode, const loom_cmd_program_t* program,
     const loom_cmd_program_command_range_t* range,
-    iree_host_size_t fixed_buffer_count,
+    iree_hal_capture_set_t* capture_set, iree_host_size_t fixed_buffer_count,
     const iree_hal_buffer_binding_t* fixed_bindings,
     iree_host_size_t entry_count, const loom_cmd_program_hal_entry_t* entries,
     iree_allocator_t scratch_allocator,

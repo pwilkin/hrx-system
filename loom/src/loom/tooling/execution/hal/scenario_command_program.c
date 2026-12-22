@@ -1062,7 +1062,8 @@ static iree_status_t loom_run_hal_command_scenario_calls_initialize(
       status = loom_cmd_program_hal_command_buffer_create(
           iree_hal_queue_family(context->runtime.dispatch_queue),
           command_buffer_mode, &product->program,
-          /*range=*/NULL, requirements->fixed_buffer_count, fixed_bindings,
+          /*range=*/NULL, /*capture_set=*/NULL,
+          requirements->fixed_buffer_count, fixed_bindings,
           product->entry_count, product->entries, product->host_allocator,
           &out_calls->command_buffers[call_index]);
     }
@@ -1075,7 +1076,8 @@ static iree_status_t loom_run_hal_command_scenario_calls_initialize(
       status = loom_cmd_program_hal_command_buffer_create(
           iree_hal_queue_family(context->runtime.dispatch_queue), profile_mode,
           &product->program,
-          /*range=*/NULL, requirements->fixed_buffer_count, fixed_bindings,
+          /*range=*/NULL, /*capture_set=*/NULL,
+          requirements->fixed_buffer_count, fixed_bindings,
           product->entry_count, product->entries, product->host_allocator,
           &out_calls->profile_command_buffers[call_index]);
     }

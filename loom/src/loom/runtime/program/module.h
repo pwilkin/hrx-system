@@ -139,6 +139,28 @@ iree_status_t loom_runtime_module_bind_stages(
     iree_vm_module_t* module, iree_host_size_t stage_count,
     const loom_runtime_stage_t* stages);
 
+// Replaces the recordings of individual stage submissions, so that an owner can
+// measure selected invocations without rebinding the stage table.
+typedef struct loom_runtime_module_capture_t {
+  // Borrowed owner of the replacement recordings and their result storage.
+  void* self;
+  // Selects what the next submission of |stage_index| executes. The recording
+  // behaves like the bound stage and writes a result to one more binding,
+  // |out_result|, following the stage's own. Both are borrowed until the
+  // submission returns. Leaving |out_command| NULL submits the bound stage.
+  // NULL disables replacement.
+  void (*select)(void* self, iree_host_size_t stage_index,
+                 const loom_runtime_stage_t* stage,
+                 iree_hal_command_buffer_t** out_command,
+                 iree_hal_buffer_binding_t* out_result);
+} loom_runtime_module_capture_t;
+
+// Installs or, with a zero value, removes the replacement. The model owner
+// serializes this call with VM invocations and removes the replacement before
+// its owner retires. Accepted queue work retains its resources independently.
+void loom_runtime_module_set_capture(iree_vm_module_t* module,
+                                     loom_runtime_module_capture_t capture);
+
 // Releases the copied stage table and every retained code reference at the
 // same owner boundary as bind_stages, without allocation or a device wait.
 // Submitted work retains its resources independently. Source execution rejects

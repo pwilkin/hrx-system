@@ -1734,11 +1734,12 @@ loom_runtime_dispatch_t* loom_runtime_jit_stage_dispatch(
   return stage->dispatch;
 }
 
-iree_status_t loom_runtime_jit_stage_record(
+static iree_status_t loom_runtime_jit_stage_record_range(
     const loom_runtime_jit_stage_t* stage,
     const iree_hal_queue_family_t* queue_family,
     iree_hal_command_buffer_mode_t mode,
     const loom_cmd_program_command_range_t* range,
+    iree_hal_capture_set_t* capture_set,
     iree_hal_buffer_t* const* fixed_buffers,
     iree_hal_command_buffer_t** out_command) {
   IREE_TRACE_ZONE_BEGIN(z0);
@@ -1764,13 +1765,36 @@ iree_status_t loom_runtime_jit_stage_record(
   }
   if (iree_status_is_ok(status)) {
     status = loom_cmd_program_hal_command_buffer_create(
-        queue_family, mode, &stage->program, range, fixed_buffer_count,
-        fixed_bindings, stage->entry_count, stage->entries, scratch_allocator,
-        out_command);
+        queue_family, mode, &stage->program, range, capture_set,
+        fixed_buffer_count, fixed_bindings, stage->entry_count, stage->entries,
+        scratch_allocator, out_command);
   }
   iree_arena_deinitialize(&arena);
   IREE_TRACE_ZONE_END(z0);
   return status;
+}
+
+iree_status_t loom_runtime_jit_stage_record(
+    const loom_runtime_jit_stage_t* stage,
+    const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode,
+    const loom_cmd_program_command_range_t* range,
+    iree_hal_buffer_t* const* fixed_buffers,
+    iree_hal_command_buffer_t** out_command) {
+  return loom_runtime_jit_stage_record_range(stage, queue_family, mode, range,
+                                             /*capture_set=*/NULL,
+                                             fixed_buffers, out_command);
+}
+
+iree_status_t loom_runtime_jit_stage_record_captured(
+    const loom_runtime_jit_stage_t* stage,
+    const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode, iree_hal_capture_set_t* capture_set,
+    iree_hal_buffer_t* const* fixed_buffers,
+    iree_hal_command_buffer_t** out_command) {
+  return loom_runtime_jit_stage_record_range(stage, queue_family, mode,
+                                             /*range=*/NULL, capture_set,
+                                             fixed_buffers, out_command);
 }
 
 static iree_status_t loom_runtime_jit_compile_vm_source(

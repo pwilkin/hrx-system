@@ -220,6 +220,16 @@ iree_status_t loom_runtime_jit_stage_record(
     iree_hal_buffer_t* const* fixed_buffers,
     iree_hal_command_buffer_t** out_command);
 
+// Records the whole program like stage_record, inside one interval of
+// |capture_set|. The result range is an additional binding following the
+// program's rebindable slots, supplied for every execution.
+iree_status_t loom_runtime_jit_stage_record_captured(
+    const loom_runtime_jit_stage_t* stage,
+    const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode, iree_hal_capture_set_t* capture_set,
+    iree_hal_buffer_t* const* fixed_buffers,
+    iree_hal_command_buffer_t** out_command);
+
 // Links the model's portable VM source against the declared library providers
 // and compiles named roots into one image. The entry source is primary input;
 // library-private symbols remain private. The entry may also occur in sources.

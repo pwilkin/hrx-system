@@ -46,6 +46,15 @@ iree_status_t loom_runtime_dispatch_issue(
     iree_hal_buffer_binding_table_t bindings, iree_hal_buffer_ref_t* scratch,
     uint64_t* out_value);
 
+// Records the dispatch inside one interval of |capture_set|. Issuing the
+// dispatch directly leaves no place for the interval. Logical arguments occupy
+// the first binding slots and the result range the slot after them.
+iree_status_t loom_runtime_dispatch_record_captured(
+    const loom_runtime_dispatch_t* dispatch,
+    const iree_hal_queue_family_t* queue_family,
+    iree_hal_command_buffer_mode_t mode, iree_hal_capture_set_t* capture_set,
+    iree_hal_command_buffer_t** out_command);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

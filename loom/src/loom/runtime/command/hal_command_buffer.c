@@ -337,6 +337,7 @@ static iree_status_t loom_cmd_program_hal_record(
     const loom_cmd_program_hal_entry_t* entries,
     const loom_cmd_program_hal_layout_t* layouts,
     const loom_cmd_program_hal_scratch_t* scratch,
+    iree_hal_capture_set_t* capture_set,
     iree_hal_command_buffer_t* command_buffer) {
   IREE_RETURN_IF_ERROR(iree_hal_command_buffer_begin(command_buffer));
   // A program or selected range exchanges payloads with staging and other
@@ -353,6 +354,14 @@ static iree_status_t loom_cmd_program_hal_record(
   IREE_RETURN_IF_ERROR(
       iree_hal_command_buffer_barrier(command_buffer, &acquire));
   iree_status_t status = iree_ok_status();
+  if (capture_set) {
+    status = iree_hal_command_buffer_begin_capture(
+        command_buffer, capture_set,
+        iree_hal_make_indirect_buffer_ref(
+            program->requirements.rebindable_binding_count, /*offset=*/0,
+            iree_hal_capture_set_info(capture_set)->result_length),
+        IREE_HAL_CAPTURE_FLAG_NONE);
+  }
   for (uint32_t i = 0; i < range.command_count && iree_status_is_ok(status);
        ++i) {
     const loom_cmd_program_command_t command =
@@ -422,6 +431,9 @@ static iree_status_t loom_cmd_program_hal_record(
         break;
     }
   }
+  if (iree_status_is_ok(status) && capture_set) {
+    status = iree_hal_command_buffer_end_capture(command_buffer);
+  }
   if (iree_status_is_ok(status)) {
     const iree_hal_barrier_t release = {
         .source_stage_mask = stages,
@@ -440,7 +452,7 @@ iree_status_t loom_cmd_program_hal_command_buffer_create(
     const iree_hal_queue_family_t* queue_family,
     iree_hal_command_buffer_mode_t mode, const loom_cmd_program_t* program,
     const loom_cmd_program_command_range_t* range,
-    iree_host_size_t fixed_buffer_count,
+    iree_hal_capture_set_t* capture_set, iree_host_size_t fixed_buffer_count,
     const iree_hal_buffer_binding_t* fixed_bindings,
     iree_host_size_t entry_count, const loom_cmd_program_hal_entry_t* entries,
     iree_allocator_t scratch_allocator,
@@ -476,13 +488,15 @@ iree_status_t loom_cmd_program_hal_command_buffer_create(
     status = iree_hal_command_buffer_create(
         queue_family, mode,
         IREE_HAL_COMMAND_CATEGORY_DISPATCH | IREE_HAL_COMMAND_CATEGORY_TRANSFER,
-        program->requirements.rebindable_binding_count, &command_buffer);
+        program->requirements.rebindable_binding_count + (capture_set != NULL),
+        &command_buffer);
   }
   if (iree_status_is_ok(status)) {
     IREE_TRACE_ZONE_BEGIN_NAMED(z_record, "loom_cmd_program_hal_record");
     status = loom_cmd_program_hal_record(
         program, range ? *range : loom_cmd_program_command_range_all(program),
-        fixed_bindings, entries, layouts, &scratch, command_buffer);
+        fixed_bindings, entries, layouts, &scratch, capture_set,
+        command_buffer);
     IREE_TRACE_ZONE_END(z_record);
   }
   IREE_TRACE_ZONE_BEGIN_NAMED(z_release,
