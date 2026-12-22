@@ -62,9 +62,11 @@ typedef enum iree_profile_att_instruction_category_e {
 } iree_profile_att_instruction_category_t;
 
 typedef struct iree_profile_att_rocprofiler_pc_t {
-  // ELF virtual address when |code_object_id| is nonzero.
+  // ELF virtual address when |code_object_id| is nonzero and the raw device
+  // address otherwise.
   uint64_t address;
-  // Producer marker id for the code object containing |address|.
+  // Producer marker id for the code object containing |address|. Zero when the
+  // trace has no load marker for it.
   uint64_t code_object_id;
 } iree_profile_att_rocprofiler_pc_t;
 

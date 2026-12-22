@@ -316,6 +316,69 @@ TEST(AttBundleTest, CommandBufferTraceCoversItsDispatches) {
   iree_profile_att_profile_deinitialize(&profile);
 }
 
+// Traces without code-object markers report raw addresses, which only the loads
+// of their own session and device can translate.
+TEST(AttBundleTest, ResolvesRawAddressesThroughLoads) {
+  iree_profile_att_profile_t profile;
+  iree_profile_att_profile_initialize(iree_allocator_system(), &profile);
+
+  std::vector<uint8_t> payload;
+  const auto append_load = [&](uint32_t device, uint64_t code_object_id,
+                               int64_t load_delta) {
+    iree_hal_profile_executable_code_object_load_record_t load =
+        iree_hal_profile_executable_code_object_load_record_default();
+    load.physical_device_ordinal = device;
+    load.executable_id = code_object_id;
+    load.code_object_id = code_object_id;
+    load.load_delta = load_delta;
+    load.load_size = 0x2000;
+    AppendRecord(&payload, load);
+  };
+  append_load(0, 1, 0x10000);
+  append_load(0, 1, 0x20000);
+  append_load(0, 2, 0x30000);
+  append_load(1, 3, 0x40000);
+  // Two code objects used the same address during the session.
+  append_load(0, 4, 0x50000);
+  append_load(0, 5, 0x51000);
+  IREE_ASSERT_OK(ParseChunk(
+      &profile, IREE_HAL_PROFILE_CONTENT_TYPE_EXECUTABLE_CODE_OBJECT_LOADS,
+      payload));
+
+  iree_profile_att_trace_t trace = {};
+  trace.record = iree_hal_profile_executable_trace_record_default();
+  trace.record.physical_device_ordinal = 0;
+  uint64_t code_object_id = 0;
+  uint64_t virtual_address = 0;
+  const auto resolve = [&](uint64_t address) {
+    return iree_profile_att_profile_resolve_address(
+        &profile, &trace, address, &code_object_id, &virtual_address);
+  };
+
+  // Both placements of one code object translate to the same instruction.
+  for (const uint64_t load_delta : {0x10000, 0x20000}) {
+    ASSERT_TRUE(resolve(load_delta + 0x1008));
+    EXPECT_EQ(code_object_id, 1u);
+    EXPECT_EQ(virtual_address, 0x1008u);
+  }
+  ASSERT_TRUE(resolve(0x31FFF));
+  EXPECT_EQ(code_object_id, 2u);
+  EXPECT_EQ(virtual_address, 0x1FFFu);
+
+  EXPECT_FALSE(resolve(0x32000));
+  EXPECT_FALSE(resolve(0x0FFFF));
+  EXPECT_FALSE(resolve(0x41000));
+  EXPECT_TRUE(resolve(0x50FFF));
+  EXPECT_FALSE(resolve(0x51000));
+
+  trace.record.physical_device_ordinal = 1;
+  EXPECT_TRUE(resolve(0x41000));
+  trace.session_id = profile.code_object_loads[0].session_id + 1;
+  EXPECT_FALSE(resolve(0x41000));
+
+  iree_profile_att_profile_deinitialize(&profile);
+}
+
 TEST(AttBundleTest, RejectsMalformedCodeObjectLength) {
   iree_profile_att_profile_t profile;
   iree_profile_att_profile_initialize(iree_allocator_system(), &profile);

@@ -15,6 +15,10 @@
 #include "iree/tooling/profile/att/util.h"
 
 typedef struct iree_profile_att_decode_context_t {
+  // Profile holding the code-object loads of |trace|.
+  const iree_profile_att_profile_t* profile;
+  // Trace being decoded.
+  const iree_profile_att_trace_t* trace;
   // Decoded trace result populated by this decode operation.
   iree_profile_att_decoded_trace_t* decoded_trace;
   // Terminal error produced while inside the ROCm decoder callback.
@@ -180,14 +184,19 @@ static void iree_profile_att_decode_callback(
                                  "instruction duration");
             return;
           }
+          iree_profile_att_pc_key_t pc = {
+              .code_object_id = instruction->pc.code_object_id,
+              .address = instruction->pc.address,
+          };
+          if (pc.code_object_id == 0 &&
+              !iree_profile_att_profile_resolve_address(
+                  context->profile, context->trace, instruction->pc.address,
+                  &pc.code_object_id, &pc.address)) {
+            pc.address = instruction->pc.address;
+          }
           iree_profile_att_instruction_stats_t* stats = NULL;
           iree_status_t status = iree_profile_att_find_or_append_instruction(
-              decoded_trace,
-              (iree_profile_att_pc_key_t){
-                  .code_object_id = instruction->pc.code_object_id,
-                  .address = instruction->pc.address,
-              },
-              &stats);
+              decoded_trace, pc, &stats);
           if (!iree_status_is_ok(status)) {
             context->callback_status = status;
             return;
@@ -276,6 +285,8 @@ iree_status_t iree_profile_att_decode_trace(
       host_allocator, comgr, out_decoded_trace);
 
   iree_profile_att_decode_context_t context = {
+      .profile = profile,
+      .trace = trace,
       .decoded_trace = out_decoded_trace,
       .callback_status = iree_ok_status(),
       .rocprofiler = rocprofiler,

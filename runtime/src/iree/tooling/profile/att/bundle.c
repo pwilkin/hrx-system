@@ -322,6 +322,37 @@ const iree_profile_att_code_object_t* iree_profile_att_profile_find_code_object(
   return NULL;
 }
 
+bool iree_profile_att_profile_resolve_address(
+    const iree_profile_att_profile_t* profile,
+    const iree_profile_att_trace_t* trace, uint64_t address,
+    uint64_t* out_code_object_id, uint64_t* out_virtual_address) {
+  *out_code_object_id = 0;
+  *out_virtual_address = 0;
+  const iree_profile_att_code_object_load_t* match = NULL;
+  for (iree_host_size_t i = 0; i < profile->code_object_load_count; ++i) {
+    const iree_profile_att_code_object_load_t* load =
+        &profile->code_object_loads[i];
+    if (load->session_id != trace->session_id ||
+        load->physical_device_ordinal !=
+            trace->record.physical_device_ordinal ||
+        address - (uint64_t)load->load_delta >= load->load_size) {
+      continue;
+    }
+    // Loads carry no lifetime, so a reused address has no single owner.
+    if (match && (match->code_object_id != load->code_object_id ||
+                  match->load_delta != load->load_delta)) {
+      return false;
+    }
+    match = load;
+  }
+  if (!match) {
+    return false;
+  }
+  *out_code_object_id = match->code_object_id;
+  *out_virtual_address = address - (uint64_t)match->load_delta;
+  return true;
+}
+
 const iree_profile_att_function_t* iree_profile_att_profile_find_function(
     const iree_profile_att_profile_t* profile,
     iree_hal_profile_session_id_t session_id, uint64_t executable_id,

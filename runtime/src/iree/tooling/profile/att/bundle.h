@@ -132,6 +132,14 @@ const iree_profile_att_code_object_t* iree_profile_att_profile_find_code_object(
     iree_hal_profile_session_id_t session_id, uint64_t executable_id,
     uint64_t code_object_id);
 
+// Translates the raw device |address| of an instruction in |trace| into the
+// code object loaded there and the instruction's ELF virtual address. Returns
+// false if no load covers |address| or loads of different code objects do.
+bool iree_profile_att_profile_resolve_address(
+    const iree_profile_att_profile_t* profile,
+    const iree_profile_att_trace_t* trace, uint64_t address,
+    uint64_t* out_code_object_id, uint64_t* out_virtual_address);
+
 const iree_profile_att_function_t* iree_profile_att_profile_find_function(
     const iree_profile_att_profile_t* profile,
     iree_hal_profile_session_id_t session_id, uint64_t executable_id,
