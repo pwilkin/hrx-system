@@ -114,6 +114,13 @@ IREE_FLAG_LIST_NAMED(
     "profiled batch. May be repeated and requires --profile-data to include "
     "counters or counter-ranges. If omitted, the target's default supported "
     "counter set is selected.");
+IREE_FLAG_LIST_NAMED(
+    string, capture_counter, "capture-counter",
+    "Hardware counter captured around one additional dispatch_complete batch "
+    "after the scored measurement: a common metric (workitems, subgroups, "
+    "instructions, vector-instructions, scalar-instructions) or a name the "
+    "device defines. May be repeated; the device counts all of them in one "
+    "execution or the benchmark fails. Needs no profiling session.");
 IREE_FLAG_NAMED(
     string, profile_artifacts_dir, "profile-artifacts-dir", "",
     "Directory receiving raw IREE HAL profile bundles from final profiled "
@@ -348,6 +355,11 @@ iree_status_t loom_benchmark_options_from_flags(
   out_options->profile_counters = (iree_string_view_list_t){
       .count = profile_counters.count,
       .values = profile_counters.values,
+  };
+  const iree_flag_string_list_t capture_counters = FLAG_capture_counter_list();
+  out_options->capture_counters = (iree_string_view_list_t){
+      .count = capture_counters.count,
+      .values = capture_counters.values,
   };
   out_options->profile_data_requested =
       !iree_string_view_is_empty(out_options->profile_data) &&

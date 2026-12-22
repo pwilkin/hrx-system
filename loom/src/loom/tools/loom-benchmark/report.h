@@ -109,6 +109,11 @@ iree_status_t loom_benchmark_write_hal_profile_summary_json(
     const loom_run_hal_profile_summary_t* profile,
     loom_output_stream_t* stream);
 
+// Writes the counters captured around a batch after the scored measurement.
+iree_status_t loom_benchmark_write_counter_capture_json(
+    const loom_benchmark_benchmark_result_t* benchmark_result,
+    loom_output_stream_t* stream);
+
 // Writes a final profile replay and its relationship to the scored measurement
 // without the surrounding field name.
 iree_status_t loom_benchmark_write_hal_profile_replay_json(

@@ -334,6 +334,8 @@ static iree_status_t loom_benchmark_run_comparison_window(
                        LOOM_RUN_HAL_BENCHMARK_FLAG_PROFILE_FINAL_BATCH);
   measurement_policy.hal_options.flags &=
       ~LOOM_RUN_HAL_BENCHMARK_FLAG_PROFILE_FINAL_BATCH;
+  measurement_policy.hal_options.capture_counters =
+      (iree_string_view_list_t){0};
 
   loom_benchmark_benchmark_result_t benchmark_result = {0};
   iree_status_t status = iree_ok_status();

@@ -102,6 +102,15 @@ static iree_status_t loom_benchmark_policy_from_benchmark(
         "to use measure = \"dispatch_complete\"",
         (int)benchmark_plan->name.size, benchmark_plan->name.data);
   }
+  if ((is_scenario ||
+       measure_kind != LOOM_BENCHMARK_MEASURE_DISPATCH_COMPLETE) &&
+      options->capture_counters.count != 0) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "--capture-counter requires a check.case benchmark and "
+        "--measure=dispatch_complete; `%.*s` does not qualify",
+        (int)benchmark_plan->name.size, benchmark_plan->name.data);
+  }
 
   *out_policy = (loom_benchmark_benchmark_policy_t){
       .measure_kind = measure_kind,
@@ -142,6 +151,7 @@ static iree_status_t loom_benchmark_policy_from_benchmark(
     out_policy->hal_options.timing.stable_p90_to_p50_delta_ppm =
         options->stable_p90_to_p50_ppm;
     out_policy->hal_options.dispatch_batch.dispatch_count = options->batch_size;
+    out_policy->hal_options.capture_counters = options->capture_counters;
     IREE_RETURN_IF_ERROR(loom_benchmark_parse_profile_data_families(
         options->profile_data, &out_policy->hal_options.profile_data_families));
     const iree_hal_device_profiling_data_families_t counter_data =

@@ -53,6 +53,19 @@ loom_cc_library(
     ],
 )
 
+loom_cc_library(
+    name = "counter_capture",
+    srcs = ["counter_capture.c"],
+    hdrs = ["counter_capture.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "//loom/src/loom/util:json",
+        "//loom/src/loom/util:stream",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+    ],
+)
+
 loom_cc_test(
     name = "program_test",
     srcs = ["program_test.cc"],

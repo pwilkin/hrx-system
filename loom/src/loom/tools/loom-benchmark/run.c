@@ -151,6 +151,11 @@ static iree_status_t loom_benchmark_validate_compile_only_options(
         IREE_STATUS_INVALID_ARGUMENT,
         "HAL profiling options are unavailable with --compile-only");
   }
+  if (options->capture_counters.count != 0) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "--capture-counter is unavailable with --compile-only");
+  }
   if (options->iterations_specified || options->warmup_iterations_specified ||
       options->batch_size_specified || options->min_time_ms_specified ||
       options->warmup_time_ms_specified || options->max_batches_specified ||

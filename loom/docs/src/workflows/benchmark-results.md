@@ -334,6 +334,43 @@ platform temporary directory's `iree-loom-benchmark` root.
 `--profile-artifacts-dir=DIR` retains raw HAL profile bundles when counters,
 device metrics, executable traces, or later decoding are part of the evidence.
 
+## Count hardware events
+
+`--capture-counter` counts events of one additional batch after the scored
+measurement. The benchmark records the counters around the batch itself, so no
+profiling session, decoder, or artifact is involved. Common metrics have the
+same name and meaning on every device that supports command captures:
+`workitems`, `subgroups`, `instructions`, `vector-instructions`, and
+`scalar-instructions`. Other names are defined by the device.
+
+```shell
+loom-benchmark kernel.loom \
+  --benchmark=@kernel_latency \
+  --device=amdgpu \
+  --measure=dispatch_complete \
+  --batch-size=64 \
+  --capture-counter=subgroups \
+  --capture-counter=vector-instructions \
+  --output-format=jsonl > results.jsonl
+
+jq 'select(.row == "benchmark") | .benchmark_result.counter_capture |
+    .logical_operation_count as $operations |
+    .counters[] |
+    {name, metric, unit, verified,
+     per_operation: (.total / $operations)}' results.jsonl
+```
+
+The device counts all requested counters in one execution. The benchmark fails
+if it lacks one of them or cannot count them together; repeat the run with
+fewer counters in that case. `total`, `min`, and `max` summarize the
+`instance_count` hardware units that counted. `counter_capture.warnings` can
+contain:
+
+- `contended`: another profiler used the counters around the same time.
+- `device_wide_counter`: work of other queues and processes is counted too, so
+  the device must be otherwise idle.
+- `unverified_counter`: a definition was not checked on this exact hardware.
+
 ## Read profile rows
 
 Final-batch profiling is a distinct execution after the scored measurement.
@@ -351,8 +388,8 @@ loom-benchmark kernel.loom \
   --benchmark=@kernel_latency \
   --device=amdgpu \
   --measure=dispatch_complete \
-  --profile-data=counter-ranges \
-  --profile-counter=SQ_WAVES \
+  --profile-data=dispatch-events,counters \
+  --profile-counter=subgroups \
   --profile-artifacts-dir=profile-data \
   --artifact-bundle-dir=kernel-run
 ```

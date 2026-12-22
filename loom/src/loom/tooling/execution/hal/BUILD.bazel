@@ -193,6 +193,7 @@ loom_cc_library(
     deps = [
         ":artifact",
         ":runtime",
+        "//loom/src/loom/runtime/command:counter_capture",
         "//runtime/src/iree/base",
         "//runtime/src/iree/hal",
         "//runtime/src/iree/tooling:value_io",
@@ -283,6 +284,7 @@ loom_cc_library(
     deps = [
         ":invocation",
         ":runtime",
+        "//loom/src/loom/runtime/command:counter_capture",
         "//loom/src/loom/tooling/execution:benchmark",
         "//runtime/src/iree/base",
         "//runtime/src/iree/hal",

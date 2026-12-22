@@ -171,6 +171,18 @@ static iree_status_t loom_run_hal_benchmark_options_validate(
   return iree_ok_status();
 }
 
+// Fails if |options| requests counters of a batch the benchmark submits as
+// recorded by its caller.
+static iree_status_t loom_run_hal_benchmark_reject_counter_capture(
+    const loom_run_hal_benchmark_options_t* options) {
+  if (options->capture_counters.count != 0) {
+    return iree_make_status(IREE_STATUS_UNIMPLEMENTED,
+                            "counters cannot be captured around commands the "
+                            "benchmark does not record itself");
+  }
+  return iree_ok_status();
+}
+
 static bool loom_run_hal_benchmark_options_request_explicit_profile_counters(
     const loom_run_hal_benchmark_options_t* options) {
   if (!options->profile_counter_sets) {
@@ -731,6 +743,88 @@ static iree_status_t loom_run_hal_benchmark_profile_final_sequence_batch(
   return status;
 }
 
+// Dispatches of one captured batch: a ring of bindings for one candidate, or a
+// ring of plans for a sequence of candidates.
+typedef struct loom_run_hal_benchmark_capture_source_t {
+  // Number of dispatches in the sequence, or zero for a ring of bindings.
+  iree_host_size_t sequence_count;
+  // One candidate, or one per dispatch of the sequence.
+  const loom_run_hal_prepared_candidate_t* const* candidates;
+  // Execution epoch of each dispatch of the sequence.
+  const iree_host_size_t* execution_epochs;
+  // One plan, or one per ring slot and dispatch of the sequence.
+  const loom_run_hal_invocation_plan_t* const* plans;
+  // Number of ring slots.
+  iree_host_size_t ring_count;
+  // Bindings of each ring slot. Unused for a sequence.
+  const loom_run_hal_binding_list_t* binding_lists;
+} loom_run_hal_benchmark_capture_source_t;
+
+// Records the batch once more with counters around its dispatches, runs it and
+// reads them. The timed batches are complete, so the counters neither slow them
+// down nor count them.
+static iree_status_t loom_run_hal_benchmark_capture_final_batch(
+    const loom_run_hal_runtime_t* runtime,
+    const loom_run_hal_benchmark_capture_source_t* source,
+    const loom_run_hal_benchmark_options_t* options, iree_allocator_t allocator,
+    loom_run_hal_benchmark_result_t* out_result) {
+  if (options->capture_counters.count == 0) {
+    return iree_ok_status();
+  }
+  loom_counter_capture_t capture = {0};
+  iree_status_t status = loom_counter_capture_initialize(
+      iree_hal_queue_family(runtime->dispatch_queue), runtime->staging_pool,
+      /*slot_count=*/1, options->capture_counters, allocator, &capture);
+  loom_run_hal_dispatch_batch_t batch = {0};
+  if (iree_status_is_ok(status)) {
+    loom_run_hal_dispatch_batch_options_t batch_options =
+        options->dispatch_batch;
+    batch_options.capture = &capture;
+    if (source->sequence_count) {
+      status = loom_run_hal_dispatch_sequence_batch_prepare_from_plan_ring(
+          runtime, source->sequence_count, source->candidates,
+          source->execution_epochs, source->ring_count, source->plans,
+          /*plan_ring_offset=*/0, &batch_options, allocator, &batch);
+    } else {
+      status = loom_run_hal_dispatch_batch_prepare_from_binding_ring(
+          runtime, source->candidates[0], source->plans[0], source->ring_count,
+          source->binding_lists, /*binding_list_offset=*/0, &batch_options,
+          allocator, &batch);
+    }
+  }
+  if (iree_status_is_ok(status)) {
+    // Counters that depend on caches see the state the timed batches saw.
+    loom_run_hal_benchmark_batch_context_t context = {
+        .runtime = runtime,
+        .batches = &batch,
+        .batch_count = 1,
+    };
+    status = loom_run_hal_benchmark_warm_profiled_batch(
+        (loom_run_benchmark_batch_callback_t){
+            .fn = loom_run_hal_benchmark_execute_batch,
+            .user_data = &context,
+        },
+        &options->timing);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_counter_capture_reset(&capture, /*slot_count=*/1);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_dispatch_batch_execute(runtime, &batch);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_counter_capture_collect(&capture, /*slot=*/0, allocator,
+                                          &out_result->counter_capture);
+  }
+  if (iree_status_is_ok(status)) {
+    out_result->counter_capture_dispatch_count = batch.dispatch_count;
+  }
+  loom_run_hal_dispatch_batch_deinitialize(&batch);
+  loom_counter_capture_deinitialize(&capture);
+  return iree_status_annotate(status,
+                              IREE_SV("while capturing benchmark counters"));
+}
+
 static const iree_hal_profile_sink_vtable_t
     loom_run_hal_profile_tee_sink_vtable = {
         .destroy = loom_run_hal_profile_tee_sink_destroy,
@@ -790,6 +884,17 @@ static iree_status_t loom_run_hal_benchmark_queue_dispatch_binding_ring(
                         LOOM_RUN_HAL_BENCHMARK_FLAG_PROFILE_FINAL_BATCH)) {
     status = loom_run_hal_benchmark_run_profiled_batch(
         runtime, callback, options, allocator, &out_result->profile_replay);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_benchmark_capture_final_batch(
+        runtime,
+        &(loom_run_hal_benchmark_capture_source_t){
+            .candidates = &candidate,
+            .plans = &plan,
+            .ring_count = binding_list_count,
+            .binding_lists = binding_lists,
+        },
+        options, allocator, out_result);
   }
   if (iree_status_is_ok(status)) {
     out_result->binding_ring_count = binding_list_count;
@@ -878,6 +983,17 @@ iree_status_t loom_run_hal_benchmark_dispatch_binding_ring(
     status = loom_run_hal_benchmark_profile_final_batch(
         runtime, candidate, plan, binding_list_count, binding_lists, options,
         allocator, &out_result->profile_replay);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_benchmark_capture_final_batch(
+        runtime,
+        &(loom_run_hal_benchmark_capture_source_t){
+            .candidates = &candidate,
+            .plans = &plan,
+            .ring_count = binding_list_count,
+            .binding_lists = binding_lists,
+        },
+        options, allocator, out_result);
   }
   if (iree_status_is_ok(status)) {
     out_result->binding_ring_count = binding_list_count;
@@ -1017,6 +1133,7 @@ iree_status_t loom_run_hal_benchmark_dispatch_binding_table_ring(
     loom_run_hal_benchmark_result_t* out_result) {
   loom_run_hal_benchmark_result_initialize(out_result);
   IREE_RETURN_IF_ERROR(loom_run_hal_benchmark_options_validate(options));
+  IREE_RETURN_IF_ERROR(loom_run_hal_benchmark_reject_counter_capture(options));
   if (ring == NULL || ring->ring_count == 0) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "HAL benchmark binding table ring must contain at "
@@ -1261,6 +1378,7 @@ iree_status_t loom_run_hal_benchmark_command_buffer_ring(
     loom_run_hal_benchmark_result_t* out_result) {
   loom_run_hal_benchmark_result_initialize(out_result);
   IREE_RETURN_IF_ERROR(loom_run_hal_benchmark_options_validate(options));
+  IREE_RETURN_IF_ERROR(loom_run_hal_benchmark_reject_counter_capture(options));
   if (ring == NULL || ring->ring_count == 0) {
     return iree_make_status(
         IREE_STATUS_INVALID_ARGUMENT,
@@ -1406,6 +1524,18 @@ iree_status_t loom_run_hal_benchmark_dispatch_sequence_plan_ring(
     status = loom_run_hal_benchmark_profile_final_sequence_batch(
         runtime, sequence_count, candidates, execution_epochs, plan_ring_count,
         plans, options, allocator, &out_result->profile_replay);
+  }
+  if (iree_status_is_ok(status)) {
+    status = loom_run_hal_benchmark_capture_final_batch(
+        runtime,
+        &(loom_run_hal_benchmark_capture_source_t){
+            .sequence_count = sequence_count,
+            .candidates = candidates,
+            .execution_epochs = execution_epochs,
+            .plans = plans,
+            .ring_count = plan_ring_count,
+        },
+        options, allocator, out_result);
   }
   if (iree_status_is_ok(status)) {
     out_result->binding_ring_count = plan_ring_count;

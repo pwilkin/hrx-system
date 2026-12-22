@@ -930,6 +930,8 @@ TEST(BenchmarkReportTest, ScopesComparableDispatchTimingToProfileReplay) {
       TryLookupObject(root, IREE_SV("profiled_dispatch_timing"))));
   EXPECT_TRUE(
       iree_string_view_is_empty(TryLookupObject(root, IREE_SV("profile"))));
+  EXPECT_TRUE(iree_string_view_is_empty(
+      TryLookupObject(root, IREE_SV("counter_capture"))));
 
   row->last_end_time = 2100;
   iree_string_builder_reset(&builder);
@@ -1135,6 +1137,58 @@ TEST(BenchmarkReportTest, WritesManifestFileIdentityErrors) {
       iree_string_view_is_empty(LookupObject(status, IREE_SV("message"))));
 
   loom_benchmark_artifact_bundle_deinitialize(&bundle);
+}
+
+TEST(BenchmarkReportTest, CounterCaptureReportsUnitsAndLimits) {
+  loom_benchmark_benchmark_result_t result = {};
+  result.hal_benchmark.timing.batch_size = 8;
+  loom_counter_capture_result_t* capture =
+      &result.hal_benchmark.counter_capture;
+  capture->interval_count = 1;
+  capture->contended = true;
+  result.hal_benchmark.counter_capture_dispatch_count = 16;
+  capture->counter_count = 2;
+  loom_captured_counter_t* subgroups = &capture->counters[0];
+  memcpy(subgroups->name, "SQ_WAVES", 8);
+  subgroups->name_length = 8;
+  subgroups->metric = IREE_HAL_CAPTURE_METRIC_SUBGROUPS;
+  subgroups->unit = IREE_HAL_CAPTURE_UNIT_COUNT;
+  subgroups->instance = IREE_HAL_CAPTURE_INSTANCE_COMPUTE_PARTITION;
+  subgroups->flags = IREE_HAL_CAPTURE_COUNTER_FLAG_VERIFIED;
+  subgroups->instance_count = 2;
+  subgroups->total.u64 = 96;
+  subgroups->minimum.u64 = 32;
+  subgroups->maximum.u64 = 64;
+  loom_captured_counter_t* busy = &capture->counters[1];
+  memcpy(busy->name, "Busy", 4);
+  busy->name_length = 4;
+  busy->unit = IREE_HAL_CAPTURE_UNIT_PERCENTAGE;
+  busy->value_type = IREE_HAL_CAPTURE_VALUE_TYPE_FLOAT64;
+  busy->attribution = IREE_HAL_CAPTURE_ATTRIBUTION_INTERVAL;
+  busy->instance_count = 1;
+  busy->total.f64 = busy->minimum.f64 = busy->maximum.f64 = 12.5;
+
+  iree_string_builder_t builder;
+  iree_string_builder_initialize(iree_allocator_system(), &builder);
+  loom_output_stream_t stream;
+  loom_output_stream_for_builder(&builder, &stream);
+  IREE_ASSERT_OK(loom_benchmark_write_counter_capture_json(&result, &stream));
+  // The percentage has no total: instances do not add up.
+  EXPECT_EQ(
+      std::string(iree_string_builder_buffer(&builder),
+                  iree_string_builder_size(&builder)),
+      R"({"measurement_relationship":"distinct_execution",)"
+      R"("logical_operation_count":8,"physical_dispatch_count":16,)"
+      R"("counters":[{"name":"SQ_WAVES","metric":"subgroups","unit":"count",)"
+      R"("attribution":"device","verified":true,)"
+      R"("instance":"compute_partition","instance_count":2,)"
+      R"("total":96,"min":32,"max":64},)"
+      R"({"name":"Busy","unit":"percentage","attribution":"interval",)"
+      R"("verified":false,"instance":"device","instance_count":1,)"
+      R"("min":12.5,"max":12.5}],)"
+      R"("warnings":["contended","device_wide_counter",)"
+      R"("unverified_counter"]})");
+  iree_string_builder_deinitialize(&builder);
 }
 
 }  // namespace

@@ -12,6 +12,7 @@
 #include "iree/base/api.h"
 #include "iree/hal/api.h"
 #include "iree/hal/utils/statistics_sink.h"
+#include "loom/runtime/command/counter_capture.h"
 #include "loom/tooling/execution/benchmark.h"
 #include "loom/tooling/execution/hal/invocation.h"
 
@@ -177,6 +178,11 @@ typedef struct loom_run_hal_benchmark_options_t {
   iree_string_view_t profile_artifact_path;
   // Optional borrowed sink receiving the same final-batch profile chunks.
   iree_hal_profile_sink_t* profile_artifact_sink;
+  // Borrowed names of hardware counters captured around one more batch after
+  // the measured timing window. Empty captures nothing. The benchmark fails if
+  // the device cannot count all of them together. Supported by benchmarks that
+  // record their own batches.
+  iree_string_view_list_t capture_counters;
 } loom_run_hal_benchmark_options_t;
 
 typedef struct loom_run_hal_benchmark_result_t {
@@ -189,6 +195,10 @@ typedef struct loom_run_hal_benchmark_result_t {
   iree_host_size_t command_buffer_ring_count;
   // Separate final profiled replay executed after the timing measurement.
   loom_run_hal_profile_summary_t profile_replay;
+  // Counters of a separate batch executed after the timing measurement.
+  loom_counter_capture_result_t counter_capture;
+  // Dispatches that batch issued.
+  iree_host_size_t counter_capture_dispatch_count;
 } loom_run_hal_benchmark_result_t;
 
 // One physical ring of deferred HAL bindings for repeated dispatch.

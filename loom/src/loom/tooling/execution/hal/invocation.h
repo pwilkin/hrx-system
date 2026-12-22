@@ -12,6 +12,7 @@
 #include "iree/base/api.h"
 #include "iree/hal/api.h"
 #include "iree/tooling/value_io.h"
+#include "loom/runtime/command/counter_capture.h"
 #include "loom/tooling/execution/hal/artifact.h"
 #include "loom/tooling/execution/hal/runtime.h"
 
@@ -96,6 +97,9 @@ typedef struct loom_run_hal_dispatch_batch_options_t {
   iree_hal_command_buffer_mode_t command_buffer_mode;
   // Queue execute flags used for each batch submission.
   iree_hal_queue_execute_flags_t execute_flags;
+  // Optional counters captured around all dispatches of the batch. Borrowed
+  // until the batch is released.
+  const loom_counter_capture_t* capture;
 } loom_run_hal_dispatch_batch_options_t;
 
 typedef struct loom_run_hal_queue_dispatch_t {

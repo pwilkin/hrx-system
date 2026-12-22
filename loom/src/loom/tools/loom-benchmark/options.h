@@ -114,6 +114,8 @@ typedef struct loom_benchmark_options_t {
   iree_string_view_t profile_data;
   // Requested HAL profiling counter names.
   iree_string_view_list_t profile_counters;
+  // Names of counters captured around one batch after the measurement.
+  iree_string_view_list_t capture_counters;
   // Explicit directory receiving raw HAL profile artifacts.
   iree_string_view_t profile_artifacts_dir;
   // Minimum total reachable byte size for generated dispatch input rings.

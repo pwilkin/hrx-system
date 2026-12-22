@@ -131,5 +131,26 @@ TEST(HalBenchmarkTest, CommandBufferRingRequiresProfileRecordings) {
           &runtime, &ring, &options, iree_allocator_system(), &result));
 }
 
+// Counters surround the commands a benchmark records. Commands recorded by the
+// caller cannot be captured, and dropping the request would hide that.
+TEST(HalBenchmarkTest, PrerecordedCommandsRejectCounterCaptures) {
+  const iree_string_view_t names[] = {IREE_SV("subgroups")};
+  loom_run_hal_benchmark_options_t options = {};
+  loom_run_hal_benchmark_options_initialize(&options);
+  options.capture_counters = {IREE_ARRAYSIZE(names), names};
+  loom_run_hal_runtime_t runtime = {};
+  loom_run_hal_benchmark_result_t result = {};
+  const loom_run_hal_command_buffer_ring_t command_buffers = {};
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_UNIMPLEMENTED,
+                        loom_run_hal_benchmark_command_buffer_ring(
+                            &runtime, &command_buffers, &options,
+                            iree_allocator_system(), &result));
+  const loom_run_hal_dispatch_binding_table_ring_t bindings = {};
+  IREE_EXPECT_STATUS_IS(
+      IREE_STATUS_UNIMPLEMENTED,
+      loom_run_hal_benchmark_dispatch_binding_table_ring(
+          &runtime, &bindings, &options, iree_allocator_system(), &result));
+}
+
 }  // namespace
 }  // namespace loom

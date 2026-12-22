@@ -14,6 +14,7 @@
 #include "iree/base/internal/path.h"
 #include "iree/hal/api.h"
 #include "iree/tooling/device_util.h"
+#include "loom/runtime/command/counter_capture.h"
 #include "loom/sanitizer/options.h"
 #include "loom/tooling/execution/benchmark.h"
 #include "loom/tooling/io/file.h"
@@ -572,6 +573,9 @@ iree_status_t loom_benchmark_append_plan_row(
     IREE_RETURN_IF_ERROR(loom_json_object_write_bool_field(
         &cli_overrides, IREE_SV("profile_counter"),
         options->profile_counters.count != 0));
+    IREE_RETURN_IF_ERROR(loom_json_object_write_bool_field(
+        &cli_overrides, IREE_SV("capture_counter"),
+        options->capture_counters.count != 0));
     IREE_RETURN_IF_ERROR(loom_json_object_write_bool_field(
         &cli_overrides, IREE_SV("profile_artifacts_dir"),
         !iree_string_view_is_empty(options->profile_artifacts_dir)));
@@ -1560,6 +1564,36 @@ iree_status_t loom_benchmark_write_hal_profile_replay_json(
   return loom_json_object_end(&object);
 }
 
+iree_status_t loom_benchmark_write_counter_capture_json(
+    const loom_benchmark_benchmark_result_t* benchmark_result,
+    loom_output_stream_t* stream) {
+  const loom_counter_capture_result_t* capture =
+      &benchmark_result->hal_benchmark.counter_capture;
+  loom_json_object_writer_t object;
+  IREE_RETURN_IF_ERROR(loom_json_object_begin(stream, &object));
+  IREE_RETURN_IF_ERROR(loom_json_object_write_string_field(
+      &object, IREE_SV("measurement_relationship"),
+      IREE_SV("distinct_execution")));
+  IREE_RETURN_IF_ERROR(loom_json_object_write_host_size_field(
+      &object, IREE_SV("logical_operation_count"),
+      benchmark_result->hal_benchmark.timing.batch_size));
+  IREE_RETURN_IF_ERROR(loom_json_object_write_host_size_field(
+      &object, IREE_SV("physical_dispatch_count"),
+      benchmark_result->hal_benchmark.counter_capture_dispatch_count));
+  IREE_RETURN_IF_ERROR(
+      loom_json_object_begin_field(&object, IREE_SV("counters")));
+  IREE_RETURN_IF_ERROR(
+      loom_counter_capture_write_counters_json(capture, stream));
+  IREE_RETURN_IF_ERROR(
+      loom_json_object_begin_field(&object, IREE_SV("warnings")));
+  loom_json_array_writer_t warnings;
+  IREE_RETURN_IF_ERROR(loom_json_array_begin(stream, &warnings));
+  IREE_RETURN_IF_ERROR(
+      loom_counter_capture_write_warnings_json(capture, &warnings));
+  IREE_RETURN_IF_ERROR(loom_json_array_end(&warnings));
+  return loom_json_object_end(&object);
+}
+
 iree_status_t loom_benchmark_write_hal_timing_interpretation_json(
     const loom_benchmark_benchmark_policy_t* policy,
     const loom_benchmark_benchmark_result_t* benchmark_result,
@@ -2152,6 +2186,12 @@ iree_status_t loom_benchmark_write_benchmark_evidence_fields_json(
         loom_json_object_begin_field(object, IREE_SV("profile_replay")));
     IREE_RETURN_IF_ERROR(loom_benchmark_write_hal_profile_replay_json(
         policy, benchmark_result, object->stream));
+  }
+  if (benchmark_result->hal_benchmark.counter_capture.interval_count) {
+    IREE_RETURN_IF_ERROR(
+        loom_json_object_begin_field(object, IREE_SV("counter_capture")));
+    IREE_RETURN_IF_ERROR(loom_benchmark_write_counter_capture_json(
+        benchmark_result, object->stream));
   }
   if (benchmark_result->compile_item != NULL) {
     IREE_RETURN_IF_ERROR(loom_json_object_write_host_size_field(
