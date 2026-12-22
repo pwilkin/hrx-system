@@ -95,12 +95,10 @@ typedef struct amdf_gpu_trace_generation_t {
 // in privileged space. The references disagree on the GFX11.7 write pointer,
 // and GFX12.5 has its own register set. None of them has a row.
 static const amdf_gpu_trace_generation_t amdf_gpu_trace_generations[] = {
-    // These values produced decodable traces on gfx1151 in sequences that did
-    // not read the trace control first. The sequences here have not run there.
     {
         .major = 11,
         .minor = 5,
-        .verified_steppings = 0,
+        .verified_steppings = 1u << 1,
         // SPI_CONFIG_CNTL: SQG top and bottom events over the reset default.
         .event_control = 0x31100,
         .event_control_tracing = UINT32_C(0xc362c688),

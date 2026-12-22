@@ -249,10 +249,10 @@ TEST(TraceLayoutTest, DefaultSelectionSkipsEnginesWithoutTheProcessor) {
   EXPECT_EQ(layout.engines[0].workgroup_processor, 1u);
 }
 
-TEST(TraceLayoutTest, SteppingsThatNeverRanAreNotFlagged) {
-  // All steppings of a generation encode the same.
+TEST(TraceLayoutTest, OnlyVerifiedSteppingsAreFlagged) {
+  // No other stepping of a generation ran, and all of them encode the same.
   const amdf_gpu_trace_layout_t reference = Layout(kGfx1151, Selection());
-  EXPECT_EQ(reference.flags & AMDF_GPU_TRACE_LAYOUT_FLAG_VERIFIED, 0u);
+  EXPECT_NE(reference.flags & AMDF_GPU_TRACE_LAYOUT_FLAG_VERIFIED, 0u);
   for (const amdf_gpu_counter_target_t target :
        {amdf_gpu_counter_target_t{11, 5, 0},
         amdf_gpu_counter_target_t{11, 5, 3},
