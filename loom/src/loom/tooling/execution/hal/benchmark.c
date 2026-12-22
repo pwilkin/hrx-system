@@ -762,12 +762,21 @@ static iree_status_t loom_run_hal_benchmark_profile_final_batch(
   return status;
 }
 
-// Records the batch once more with counters around its dispatches, runs it and
-// reads them. The timed batches are complete, so the counters neither slow them
-// down nor count them.
+// The timed batches, which rotate over every slot of the binding ring.
+typedef struct loom_run_hal_benchmark_rotation_t {
+  // Executes the next timed batch.
+  loom_run_benchmark_batch_callback_t callback;
+  // Ordinal of the batch that |callback| executes next.
+  const iree_host_size_t* next_index;
+} loom_run_hal_benchmark_rotation_t;
+
+// Records the first batch once more with counters around its dispatches, runs
+// it and reads them. The timed batches are complete, so the counters neither
+// slow them down nor count them.
 static iree_status_t loom_run_hal_benchmark_capture_final_batch(
     const loom_run_hal_runtime_t* runtime,
     const loom_run_hal_benchmark_batch_source_t* source,
+    loom_run_hal_benchmark_rotation_t rotation,
     const loom_run_hal_benchmark_options_t* options, iree_allocator_t allocator,
     loom_run_hal_benchmark_result_t* out_result) {
   if (options->capture_counters.count == 0) {
@@ -786,18 +795,13 @@ static iree_status_t loom_run_hal_benchmark_capture_final_batch(
         runtime, source, &batch_options, allocator, &batch);
   }
   if (iree_status_is_ok(status)) {
-    // Counters that depend on caches see the state the timed batches saw.
-    loom_run_hal_benchmark_batch_context_t context = {
-        .runtime = runtime,
-        .batches = &batch,
-        .batch_count = 1,
-    };
-    status = loom_run_hal_benchmark_warm_profiled_batch(
-        (loom_run_benchmark_batch_callback_t){
-            .fn = loom_run_hal_benchmark_execute_batch,
-            .user_data = &context,
-        },
-        &options->timing);
+    status = loom_run_hal_benchmark_warm_profiled_batch(rotation.callback,
+                                                        &options->timing);
+  }
+  // Counters that depend on caches see the state the timed batches saw: the
+  // first batch follows the last one of the ring.
+  while (iree_status_is_ok(status) && *rotation.next_index != 0) {
+    status = rotation.callback.fn(rotation.callback.user_data);
   }
   if (iree_status_is_ok(status)) {
     status = loom_counter_capture_reset(&capture, /*slot_count=*/1);
@@ -888,6 +892,10 @@ static iree_status_t loom_run_hal_benchmark_queue_dispatch_binding_ring(
             .ring_count = binding_list_count,
             .binding_lists = binding_lists,
         },
+        (loom_run_hal_benchmark_rotation_t){
+            .callback = callback,
+            .next_index = &context.next_binding_list_index,
+        },
         options, allocator, out_result);
   }
   if (iree_status_is_ok(status)) {
@@ -963,13 +971,13 @@ iree_status_t loom_run_hal_benchmark_dispatch_binding_ring(
       .batches = batches,
       .batch_count = command_buffer_ring_count,
   };
+  const loom_run_benchmark_batch_callback_t callback = {
+      .fn = loom_run_hal_benchmark_execute_batch,
+      .user_data = &context,
+  };
   if (iree_status_is_ok(status)) {
-    status = loom_run_benchmark_run_batches(
-        (loom_run_benchmark_batch_callback_t){
-            .fn = loom_run_hal_benchmark_execute_batch,
-            .user_data = &context,
-        },
-        &options->timing, allocator, &out_result->timing);
+    status = loom_run_benchmark_run_batches(callback, &options->timing,
+                                            allocator, &out_result->timing);
   }
   const loom_run_hal_benchmark_batch_source_t source = {
       .candidates = &candidate,
@@ -985,7 +993,12 @@ iree_status_t loom_run_hal_benchmark_dispatch_binding_ring(
   }
   if (iree_status_is_ok(status)) {
     status = loom_run_hal_benchmark_capture_final_batch(
-        runtime, &source, options, allocator, out_result);
+        runtime, &source,
+        (loom_run_hal_benchmark_rotation_t){
+            .callback = callback,
+            .next_index = &context.next_batch_index,
+        },
+        options, allocator, out_result);
   }
   if (iree_status_is_ok(status)) {
     out_result->binding_ring_count = binding_list_count;
@@ -1538,13 +1551,13 @@ iree_status_t loom_run_hal_benchmark_dispatch_sequence_plan_ring(
       .batches = batches,
       .batch_count = command_buffer_ring_count,
   };
+  const loom_run_benchmark_batch_callback_t callback = {
+      .fn = loom_run_hal_benchmark_execute_batch,
+      .user_data = &context,
+  };
   if (iree_status_is_ok(status)) {
-    status = loom_run_benchmark_run_batches(
-        (loom_run_benchmark_batch_callback_t){
-            .fn = loom_run_hal_benchmark_execute_batch,
-            .user_data = &context,
-        },
-        &options->timing, allocator, &out_result->timing);
+    status = loom_run_benchmark_run_batches(callback, &options->timing,
+                                            allocator, &out_result->timing);
   }
   const loom_run_hal_benchmark_batch_source_t source = {
       .sequence_count = sequence_count,
@@ -1561,7 +1574,12 @@ iree_status_t loom_run_hal_benchmark_dispatch_sequence_plan_ring(
   }
   if (iree_status_is_ok(status)) {
     status = loom_run_hal_benchmark_capture_final_batch(
-        runtime, &source, options, allocator, out_result);
+        runtime, &source,
+        (loom_run_hal_benchmark_rotation_t){
+            .callback = callback,
+            .next_index = &context.next_batch_index,
+        },
+        options, allocator, out_result);
   }
   if (iree_status_is_ok(status)) {
     out_result->binding_ring_count = plan_ring_count;
