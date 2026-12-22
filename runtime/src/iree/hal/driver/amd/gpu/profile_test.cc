@@ -79,6 +79,9 @@ struct ProfileSink {
   std::vector<size_t> sample_dispatch_counts;
   // Latest account of the session's counter samples.
   iree_hal_profile_collection_record_t collection = {};
+  // Trace partitions with their bytes, in emission order.
+  std::vector<std::pair<iree_hal_profile_executable_trace_record_t, uint64_t>>
+      traces;
   // Every native placement sharing an emitted image.
   std::vector<iree_hal_profile_executable_code_object_load_record_t> loads;
   // Metadata loss with an unknown number of missing unique executables.
@@ -244,6 +247,16 @@ struct ProfileSink {
                      metadata->content_type,
                      IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS)) {
         std::memcpy(&sink.collection, spans[i].data, sizeof(sink.collection));
+      } else if (iree_string_view_equal(
+                     metadata->content_type,
+                     IREE_HAL_PROFILE_CONTENT_TYPE_EXECUTABLE_TRACES)) {
+        std::pair<iree_hal_profile_executable_trace_record_t, uint64_t> trace;
+        EXPECT_EQ(spans[i].data_length,
+                  sizeof(trace.first) + sizeof(trace.second));
+        std::memcpy(&trace.first, spans[i].data, sizeof(trace.first));
+        std::memcpy(&trace.second, spans[i].data + sizeof(trace.first),
+                    sizeof(trace.second));
+        sink.traces.push_back(trace);
       }
     }
     sink.dropped += metadata->dropped_record_count;
@@ -384,7 +397,7 @@ class GpuProfileTest : public ::testing::Test {
   }
   void Begin(uint64_t frequency = 0) {
     IREE_ASSERT_OK(iree_hal_amd_gpu_profile_begin(
-        &options_, 37, 2, frequency, /*counters=*/nullptr,
+        &options_, 37, 2, frequency, /*counters=*/nullptr, /*traces=*/nullptr,
         iree_allocator_system(), &profile_));
   }
   void Append(uint32_t queue = 0) {
@@ -404,8 +417,8 @@ class GpuProfileTest : public ::testing::Test {
   iree_hal_amd_gpu_profile_t* profile_ = nullptr;
 };
 
-// Family whose capture sets count one value. A result is a nonzero word
-// followed by that value.
+// Family whose capture sets count one value or trace one partition. A result is
+// a nonzero word followed by that value or by eight trace bytes.
 struct CaptureDevice {
   // HAL device object seen by the capture API.
   iree_hal_resource_t resource;
@@ -480,15 +493,31 @@ struct CaptureDevice {
               return words[0] ? iree_ok_status()
                               : iree_status_from_code(IREE_STATUS_DATA_LOSS);
             },
+        .decode_trace =
+            [](const iree_hal_capture_set_t*, iree_const_byte_span_t result,
+               iree_hal_capture_trace_partition_t* out_partitions,
+               iree_hal_capture_result_flags_t* out_flags) {
+              uint64_t state = 0;
+              std::memcpy(&state, result.data, sizeof(state));
+              out_partitions[0] = {.offset = 8, .length = 8};
+              *out_flags = IREE_HAL_CAPTURE_RESULT_FLAG_NONE;
+              return state ? iree_ok_status()
+                           : iree_status_from_code(IREE_STATUS_DATA_LOSS);
+            },
     };
     auto* device = reinterpret_cast<CaptureDevice*>(base);
     const bool holds_clocks =
         params->flags & IREE_HAL_CAPTURE_SET_FLAG_STABLE_CLOCKS;
+    const bool is_trace = params->kind == IREE_HAL_CAPTURE_KIND_EXECUTION_TRACE;
     const iree_hal_capture_set_info_t info = {
+        .kind = params->kind,
         .flags = params->flags,
-        .counter_count = 1,
-        .counters = &counter,
-        .value_count = 1,
+        .counter_count = is_trace ? 0u : 1u,
+        .counters = is_trace ? nullptr : &counter,
+        .value_count = is_trace ? 0u : 1u,
+        .trace = {.format = IREE_SV("amdgpu_att"),
+                  .partition_count = is_trace ? 1u : 0u,
+                  .is_verified = true},
         .result_length = 16,
         .result_alignment = 8,
     };
@@ -527,9 +556,9 @@ class GpuCounterProfileTest : public GpuProfileTest {
     iree_hal_counter_profile_t* counters = nullptr;
     IREE_ASSERT_OK(iree_hal_counter_profile_create(
         &params, iree_allocator_system(), &counters));
-    iree_status_t status =
-        iree_hal_amd_gpu_profile_begin(&options_, 37, 2, 100000000, counters,
-                                       iree_allocator_system(), &profile_);
+    iree_status_t status = iree_hal_amd_gpu_profile_begin(
+        &options_, 37, 2, 100000000, counters, /*traces=*/nullptr,
+        iree_allocator_system(), &profile_);
     iree_hal_counter_profile_release(counters);
     IREE_ASSERT_OK(status);
   }
@@ -765,6 +794,265 @@ TEST_F(GpuCounterProfileTest, EndReturnsTheClocksBeforeRecordingsDo) {
   EXPECT_EQ(iree_hal_amd_gpu_profile_counters(profile_), nullptr);
 }
 
+// Retirement of operations in a session that traces them.
+class GpuTraceProfileTest : public GpuProfileTest {
+ protected:
+  void SetUp() override {
+    GpuProfileTest::SetUp();
+    options_.data_families = IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
+                             IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES;
+    for (size_t i = 0; i < metadata_.size(); ++i) {
+      IREE_ASSERT_OK(executables_[i].Capture(&metadata_[i]));
+      iree_hal_executable_release(&executables_[i].base);
+    }
+  }
+
+  void TearDown() override {
+    GpuProfileTest::TearDown();
+    iree_hal_trace_profile_free(traces_.profile);
+    for (auto* metadata : metadata_) {
+      iree_hal_amd_gpu_profile_executable_release(metadata);
+    }
+  }
+
+  void BeginTraces(uint64_t max_trace_count = 0) {
+    options_.executable_traces.max_trace_count = max_trace_count;
+    const iree_hal_trace_profile_params_t params = {
+        .options = &options_,
+        .queue_family = &device_.family,
+    };
+    IREE_ASSERT_OK(iree_hal_trace_profile_create(
+        &params, iree_allocator_system(), &traces_.profile));
+    traces_.address = 0x1000;
+    traces_.result = iree_make_byte_span(result_.data(), sizeof(result_));
+    IREE_ASSERT_OK(iree_hal_amd_gpu_profile_begin(
+        &options_, 37, 2, 100000000, /*counters=*/nullptr, &traces_,
+        iree_allocator_system(), &profile_));
+  }
+
+  iree_hal_amd_gpu_profile_dispatch_t Dispatch(size_t executable) {
+    iree_hal_amd_gpu_profile_dispatch_t dispatch = {
+        .executable = metadata_[executable],
+        .event = iree_hal_profile_dispatch_event_default(),
+    };
+    dispatch.event.executable_id =
+        iree_hal_amd_gpu_profile_executable_id(metadata_[executable]);
+    dispatch.event.function_ordinal = static_cast<uint32_t>(executable);
+    return dispatch;
+  }
+
+  iree_hal_amd_gpu_profile_operation_t DirectOperation() {
+    iree_hal_amd_gpu_profile_operation_t operation;
+    iree_hal_amd_gpu_profile_operation_initialize(
+        profile_, 1, IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_DISPATCH, 0, 1, 1,
+        &operation);
+    operation.completion.count = 1;
+    operation.dispatch = Dispatch(0);
+    return operation;
+  }
+
+  // Creates a recording with one dispatch of function `first` and one of
+  // function `second`, each in its own executable.
+  void CreateCommands(iree_hal_amd_gpu_profile_commands_t** out_commands) {
+    auto record = iree_hal_profile_command_buffer_record_default();
+    record.command_buffer_id = 51;
+    IREE_ASSERT_OK(iree_hal_amd_gpu_profile_commands_create(
+        &record, iree_allocator_system(), out_commands));
+    for (uint32_t i = 0; i < 2; ++i) {
+      auto dispatch = Dispatch(i);
+      dispatch.event.flags =
+          IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_COMMAND_BUFFER;
+      dispatch.event.command_buffer_id = record.command_buffer_id;
+      dispatch.event.command_index = i;
+      IREE_ASSERT_OK(iree_hal_amd_gpu_profile_commands_append(*out_commands,
+                                                              dispatch, {}));
+    }
+  }
+
+  iree_hal_amd_gpu_profile_operation_t RecordedOperation(
+      iree_hal_amd_gpu_profile_commands_t* commands) {
+    iree_hal_amd_gpu_profile_operation_t operation;
+    iree_hal_amd_gpu_profile_operation_initialize(
+        profile_, 1, IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_EXECUTE, 0, 1, 2,
+        &operation);
+    operation.event.command_buffer_id = 51;
+    operation.commands = commands;
+    operation.completion.count = 2;
+    return operation;
+  }
+
+  void Complete(const iree_hal_amd_gpu_profile_operation_t& operation,
+                uint64_t trace) {
+    result_ = {1, trace};
+    iree_hal_amd_gpu_profile_operation_complete(profile_, &operation,
+                                                &operation.completion);
+  }
+
+  // Family that owns the session's capture set.
+  CaptureDevice device_;
+  // Sources of |metadata_|, released during setup.
+  std::array<ReflectionExecutable, 2> executables_;
+  // Attribution of the two functions.
+  std::array<iree_hal_amd_gpu_profile_executable_t*, 2> metadata_ = {};
+  // The session's one result.
+  std::array<uint64_t, 2> result_ = {};
+  // Traces of |profile_|, which they outlive.
+  iree_hal_amd_gpu_profile_traces_t traces_ = {};
+};
+
+TEST_F(GpuTraceProfileTest, TraceOfADispatchNamesItsEvent) {
+  ASSERT_NO_FATAL_FAILURE(BeginTraces(/*max_trace_count=*/2));
+  for (uint64_t i = 1; i <= 3; ++i) {
+    auto operation = DirectOperation();
+    EXPECT_EQ(iree_hal_amd_gpu_profile_claim_trace(profile_, 0, &operation),
+              i < 3);
+    EXPECT_EQ(operation.traced, i < 3);
+    ASSERT_NO_FATAL_FAILURE(Complete(operation, 100 * i));
+    IREE_ASSERT_OK(iree_hal_amd_gpu_profile_flush(profile_));
+  }
+  ASSERT_EQ(sink_.dispatches.size(), 3u);
+  ASSERT_EQ(sink_.traces.size(), 2u);
+  for (size_t i = 0; i < 2; ++i) {
+    const auto& [trace, value] = sink_.traces[i];
+    const auto& event = sink_.dispatches[i];
+    EXPECT_EQ(value, 100 * (i + 1));
+    EXPECT_EQ(trace.flags,
+              IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_DISPATCH_EVENT);
+    EXPECT_EQ(trace.trace_id, i + 1);
+    EXPECT_EQ(trace.dispatch_event_id, event.event_id);
+    EXPECT_EQ(trace.submission_id, event.submission_id);
+    EXPECT_EQ(trace.executable_id, event.executable_id);
+    EXPECT_EQ(trace.function_ordinal, event.function_ordinal);
+    EXPECT_EQ(trace.command_buffer_id, 0u);
+    EXPECT_EQ(trace.queue_ordinal, 1u);
+    EXPECT_EQ(trace.stream_id, sink_.queues[1].stream_id);
+  }
+  EXPECT_EQ(sink_.collection.reasons, IREE_HAL_PROFILE_COLLECTION_REASON_LIMIT);
+  EXPECT_EQ(sink_.collection.selected_count, 3u);
+  EXPECT_EQ(sink_.collection.delivered_count, 2u);
+}
+
+TEST_F(GpuTraceProfileTest, TraceOfARecordingBringsAllItsExecutables) {
+  // Only the second dispatch gets an event, but the trace shows both.
+  options_.capture_filter.flags =
+      IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_EXECUTABLE_FUNCTION_PATTERN;
+  options_.capture_filter.executable_function_pattern = IREE_SV("sec*");
+  ASSERT_NO_FATAL_FAILURE(BeginTraces());
+  iree_hal_amd_gpu_profile_commands_t* commands = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CreateCommands(&commands));
+  auto operation = RecordedOperation(commands);
+  EXPECT_TRUE(iree_hal_amd_gpu_profile_claim_trace(profile_, 0, &operation));
+  ASSERT_NO_FATAL_FAILURE(Complete(operation, 7));
+  iree_hal_amd_gpu_profile_commands_release(commands);
+  // The trace keeps what it needs across a failed flush.
+  sink_.fail_content_type = IREE_HAL_PROFILE_CONTENT_TYPE_EXECUTABLE_TRACES;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DATA_LOSS,
+                        iree_hal_amd_gpu_profile_flush(profile_));
+  sink_.fail_content_type = {};
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_flush(profile_));
+  ASSERT_EQ(sink_.dispatches.size(), 1u);
+  EXPECT_EQ(sink_.dispatches[0].command_index, 1u);
+  EXPECT_EQ(sink_.executables.size(), 2u);
+  EXPECT_EQ(sink_.commands, std::vector<uint64_t>({51}));
+  ASSERT_EQ(sink_.traces.size(), 1u);
+  const auto& [trace, value] = sink_.traces[0];
+  EXPECT_EQ(value, 7u);
+  EXPECT_EQ(trace.flags, IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_NONE);
+  EXPECT_EQ(trace.command_buffer_id, 51u);
+  EXPECT_EQ(trace.command_index, UINT32_MAX);
+  EXPECT_EQ(trace.function_ordinal, UINT32_MAX);
+  EXPECT_EQ(trace.executable_id, 0u);
+  EXPECT_EQ(trace.submission_id, sink_.dispatches[0].submission_id);
+  EXPECT_EQ(sink_.collection.state, IREE_HAL_PROFILE_COLLECTION_STATE_COMPLETE);
+}
+
+TEST_F(GpuTraceProfileTest, OperationsOutsideTheFilterAreNotSelected) {
+  options_.capture_filter.flags =
+      IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_COMMAND_INDEX;
+  options_.capture_filter.command_index = 2;
+  ASSERT_NO_FATAL_FAILURE(BeginTraces());
+  iree_hal_amd_gpu_profile_commands_t* commands = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CreateCommands(&commands));
+  auto operation = RecordedOperation(commands);
+  EXPECT_FALSE(iree_hal_amd_gpu_profile_claim_trace(profile_, 0, &operation));
+  ASSERT_NO_FATAL_FAILURE(Complete(operation, 7));
+  iree_hal_amd_gpu_profile_commands_release(commands);
+  // An operation without a dispatch has nothing to trace.
+  iree_hal_amd_gpu_profile_operation_initialize(
+      profile_, 1, IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_EXECUTE, 0, 1, 2,
+      &operation);
+  EXPECT_FALSE(iree_hal_amd_gpu_profile_claim_trace(profile_, 0, &operation));
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_flush(profile_));
+  EXPECT_TRUE(sink_.traces.empty());
+  EXPECT_EQ(sink_.collection.selected_count, 0u);
+}
+
+TEST_F(GpuTraceProfileTest, UnusedClaimsAreGivenBack) {
+  ASSERT_NO_FATAL_FAILURE(BeginTraces());
+  // The queue did not accept this one.
+  auto operation = DirectOperation();
+  EXPECT_TRUE(iree_hal_amd_gpu_profile_claim_trace(profile_, 0, &operation));
+  iree_hal_amd_gpu_profile_operation_cancel(profile_, &operation);
+  EXPECT_FALSE(operation.traced);
+  iree_hal_amd_gpu_profile_operation_cancel(profile_, &operation);
+  iree_hal_amd_gpu_profile_operation_cancel(profile_, nullptr);
+  // This one failed before it reached the device.
+  operation = DirectOperation();
+  EXPECT_TRUE(iree_hal_amd_gpu_profile_claim_trace(profile_, 0, &operation));
+  iree_hal_amd_gpu_profile_operation_record(profile_, &operation, false, 0);
+  // This one cannot be traced.
+  operation = DirectOperation();
+  EXPECT_FALSE(iree_hal_amd_gpu_profile_claim_trace(
+      profile_, IREE_HAL_PROFILE_COLLECTION_REASON_APPLICATION_CAPTURE,
+      &operation));
+  // This one ran but wrote no result.
+  operation = DirectOperation();
+  EXPECT_TRUE(iree_hal_amd_gpu_profile_claim_trace(profile_, 0, &operation));
+  iree_hal_amd_gpu_profile_operation_record(profile_, &operation, true, 0);
+  result_ = {};
+  iree_hal_amd_gpu_profile_operation_complete(profile_, &operation,
+                                              &operation.completion);
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_flush(profile_));
+  EXPECT_TRUE(sink_.traces.empty());
+  EXPECT_EQ(sink_.collection.reasons,
+            IREE_HAL_PROFILE_COLLECTION_REASON_APPLICATION_CAPTURE |
+                IREE_HAL_PROFILE_COLLECTION_REASON_INVALID_RESULT);
+  EXPECT_EQ(sink_.collection.skipped_count, 1u);
+  EXPECT_EQ(sink_.collection.lost_count, 1u);
+}
+
+TEST_F(GpuTraceProfileTest, TraceWithoutItsDispatchIsLost) {
+  ASSERT_NO_FATAL_FAILURE(BeginTraces());
+  // Fill the queue's dispatch stream.
+  auto operation = DirectOperation();
+  for (int i = 0; i < 4096; ++i) {
+    iree_hal_amd_gpu_profile_operation_complete(profile_, &operation,
+                                                &operation.completion);
+  }
+  EXPECT_TRUE(iree_hal_amd_gpu_profile_claim_trace(profile_, 0, &operation));
+  ASSERT_NO_FATAL_FAILURE(Complete(operation, 7));
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_flush(profile_));
+  EXPECT_TRUE(sink_.traces.empty());
+  EXPECT_EQ(sink_.collection.reasons,
+            IREE_HAL_PROFILE_COLLECTION_REASON_CAPACITY);
+  EXPECT_EQ(sink_.collection.lost_count, 1u);
+}
+
+TEST_F(GpuTraceProfileTest, EndWithAnUnwrittenTraceReleasesItsRecording) {
+  ASSERT_NO_FATAL_FAILURE(BeginTraces());
+  iree_hal_amd_gpu_profile_commands_t* commands = nullptr;
+  ASSERT_NO_FATAL_FAILURE(CreateCommands(&commands));
+  auto operation = RecordedOperation(commands);
+  EXPECT_TRUE(iree_hal_amd_gpu_profile_claim_trace(profile_, 0, &operation));
+  ASSERT_NO_FATAL_FAILURE(Complete(operation, 7));
+  iree_hal_amd_gpu_profile_commands_release(commands);
+  sink_.fail_content_type = IREE_HAL_PROFILE_CONTENT_TYPE_EXECUTABLE_TRACES;
+  IREE_EXPECT_STATUS_IS(IREE_STATUS_DATA_LOSS,
+                        iree_hal_amd_gpu_profile_end(profile_));
+  profile_ = nullptr;
+  EXPECT_TRUE(sink_.traces.empty());
+}
+
 TEST_F(GpuProfileTest, IdentitiesAndObservedAdmission) {
   ASSERT_NO_FATAL_FAILURE(Begin());
   ASSERT_EQ(sink_.devices.size(), 1u);
@@ -898,9 +1186,9 @@ TEST_F(GpuProfileTest, RegistrationProgressesDuringBlockedFlush) {
 
 TEST_F(GpuProfileTest, RegistrationAllocationDoesNotBlockFlushOrLoseHistory) {
   auto& allocator = allocator_;
-  IREE_ASSERT_OK(
-      iree_hal_amd_gpu_profile_begin(&options_, 37, 2, 0, /*counters=*/nullptr,
-                                     allocator.allocator(), &profile_));
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_begin(
+      &options_, 37, 2, 0, /*counters=*/nullptr, /*traces=*/nullptr,
+      allocator.allocator(), &profile_));
   Append(0);
   allocator.before_allocate = [&] {
     IREE_EXPECT_OK(iree_hal_amd_gpu_profile_flush(profile_));
@@ -1017,6 +1305,7 @@ TEST_F(GpuProfileTest, FailedMetadataClosesBegunSession) {
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_DATA_LOSS,
       iree_hal_amd_gpu_profile_begin(&options_, 37, 2, 0, /*counters=*/nullptr,
+                                     /*traces=*/nullptr,
                                      iree_allocator_system(), &profile_));
   EXPECT_EQ(profile_, nullptr);
   EXPECT_EQ(sink_.begins, 1);
@@ -1028,6 +1317,7 @@ TEST_F(GpuProfileTest, UnsupportedDataDoesNotStartSinkSession) {
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_UNIMPLEMENTED,
       iree_hal_amd_gpu_profile_begin(&options_, 37, 2, 0, /*counters=*/nullptr,
+                                     /*traces=*/nullptr,
                                      iree_allocator_system(), &profile_));
   EXPECT_EQ(profile_, nullptr);
   EXPECT_EQ(sink_.begins, 0);
@@ -1038,6 +1328,7 @@ TEST_F(GpuProfileTest, DispatchClockMustBeEstablishedBeforeBeginning) {
   IREE_EXPECT_STATUS_IS(
       IREE_STATUS_UNIMPLEMENTED,
       iree_hal_amd_gpu_profile_begin(&options_, 37, 2, 0, /*counters=*/nullptr,
+                                     /*traces=*/nullptr,
                                      iree_allocator_system(), &profile_));
   EXPECT_EQ(sink_.begins, 0);
   EXPECT_EQ(profile_, nullptr);

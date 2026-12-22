@@ -10,6 +10,7 @@
 #include "iree/hal/api.h"
 #include "iree/hal/driver/amd/gpu/image/image.h"
 #include "iree/hal/utils/counter_profile.h"
+#include "iree/hal/utils/trace_profile.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -141,6 +142,9 @@ typedef struct iree_hal_amd_gpu_profile_operation_t {
   uint16_t capture_omission;
   // The stream has received this operation, including a possible ring drop.
   bool recorded;
+  // The operation holds the claim on the session's trace. Its queue brackets
+  // the whole operation with the trace packets.
+  bool traced;
 } iree_hal_amd_gpu_profile_operation_t;
 
 // Alignment of an operation's sample storage and of its first counter result.
@@ -165,15 +169,27 @@ uint64_t iree_hal_amd_gpu_profile_storage_length(
     const iree_hal_amd_gpu_profile_operation_t* operation,
     uint32_t result_length);
 
+// Execution traces of one session. All storage outlives the session.
+typedef struct iree_hal_amd_gpu_profile_traces_t {
+  // Capture set, limit and records, or NULL when the session has no traces.
+  iree_hal_trace_profile_t* profile;
+  // GPU address of the result range.
+  uint64_t address;
+  // Host view of the result range.
+  iree_byte_span_t result;
+} iree_hal_amd_gpu_profile_traces_t;
+
 // Begins the requested capture and emits device/queue metadata. Unsupported
 // families fail before starting a sink session. An empty request returns NULL.
 // The filter pattern is copied and the sink remains retained until end.
 // |counters| is retained and required exactly when counter samples are
-// requested; its stable clocks are given back at end.
+// requested; its stable clocks are given back at end. |traces| is copied and
+// required exactly when executable traces are requested.
 iree_status_t iree_hal_amd_gpu_profile_begin(
     const iree_hal_device_profiling_options_t* options,
     iree_hal_profile_session_id_t session_id, uint32_t queue_count,
     uint64_t timestamp_frequency_hz, iree_hal_counter_profile_t* counters,
+    const iree_hal_amd_gpu_profile_traces_t* traces,
     iree_allocator_t host_allocator, iree_hal_amd_gpu_profile_t** out_profile);
 
 // Prepares one device-assigned coordinate before the queue accepts work.
@@ -195,6 +211,30 @@ bool iree_hal_amd_gpu_profile_timestamps_dispatches(
 // |profile|, which may be NULL.
 iree_hal_counter_profile_t* iree_hal_amd_gpu_profile_counters(
     const iree_hal_amd_gpu_profile_t* profile);
+
+// Returns the session's execution traces, or NULL without any. Borrowed from
+// |profile|, which may be NULL.
+const iree_hal_amd_gpu_profile_traces_t* iree_hal_amd_gpu_profile_traces(
+    const iree_hal_amd_gpu_profile_t* profile);
+
+// Asks for the session's trace on behalf of an accepted |operation| whose
+// completion facts are set. |conflict| is zero or why the queue cannot trace
+// it. Sets |operation|->traced and returns true if the operation got the claim.
+// Otherwise it runs untraced and has been accounted if the filter selects it.
+//
+// A recording is selected when at least one of its dispatches is. Visits every
+// recorded dispatch if the filter has a command or function predicate.
+bool iree_hal_amd_gpu_profile_claim_trace(
+    iree_hal_amd_gpu_profile_t* profile,
+    iree_hal_profile_collection_reasons_t conflict,
+    iree_hal_amd_gpu_profile_operation_t* operation);
+
+// Gives back what |operation| claimed when its queue did not accept it. NULL is
+// a no-op. An accepted operation that fails before publication gives it back
+// when it is recorded as not ready.
+void iree_hal_amd_gpu_profile_operation_cancel(
+    iree_hal_amd_gpu_profile_t* profile,
+    iree_hal_amd_gpu_profile_operation_t* operation);
 
 // Selects an entire recording using predicates known without visiting its
 // commands. Individual command/function predicates are evaluated at retirement

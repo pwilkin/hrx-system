@@ -545,6 +545,18 @@ static iree_status_t TestProfileSinkWrite(
     }
   } else if (iree_string_view_equal(
                  metadata->content_type,
+                 IREE_HAL_PROFILE_CONTENT_TYPE_EXECUTABLE_TRACES)) {
+    TestProfileSink::Trace trace;
+    IREE_RETURN_IF_ERROR(
+        CopyRecord(iovecs[0], 0, sizeof(trace.record), &trace.record));
+    if (iovec_count > 1) {
+      trace.bytes.assign(iovecs[1].data,
+                         iovecs[1].data + iovecs[1].data_length);
+    }
+    EXPECT_EQ(trace.record.data_length, trace.bytes.size());
+    test_sink->traces.push_back(std::move(trace));
+  } else if (iree_string_view_equal(
+                 metadata->content_type,
                  IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS)) {
     for (iree_host_size_t offset = 0; offset < iovecs[0].data_length;) {
       iree_hal_profile_collection_record_t record;

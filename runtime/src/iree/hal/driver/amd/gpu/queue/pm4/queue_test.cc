@@ -578,7 +578,8 @@ class KernelQueueTest : public MemoryBackendTest {
         .sink = iree::hal::cts::TestProfileSinkAsBase(&profile_sink_),
     };
     IREE_ASSERT_OK(iree_hal_amd_gpu_profile_begin(
-        &options, 1, 2, 1000000, /*counters=*/nullptr, allocator_, &profile_));
+        &options, 1, 2, 1000000, /*counters=*/nullptr, /*traces=*/nullptr,
+        allocator_, &profile_));
     iree_status_t status = iree_ok_status();
     ASSERT_TRUE(iree_hal_amd_gpu_pm4_queue_try_set_profile(queues_[0], profile_,
                                                            &status));

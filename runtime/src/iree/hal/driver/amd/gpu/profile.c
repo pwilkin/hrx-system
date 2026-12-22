@@ -346,10 +346,11 @@ uint32_t iree_hal_amd_gpu_profile_commands_count(
 }
 
 // Families that need attribution for every selected dispatch.
-#define IREE_HAL_AMD_GPU_PROFILE_DISPATCH_FAMILIES  \
-  (IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS | \
-   IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES | \
-   IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA)
+#define IREE_HAL_AMD_GPU_PROFILE_DISPATCH_FAMILIES      \
+  (IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |     \
+   IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES |     \
+   IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA | \
+   IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES)
 
 // Families that need the time of every selected dispatch.
 #define IREE_HAL_AMD_GPU_PROFILE_TIMESTAMP_FAMILIES \
@@ -402,6 +403,11 @@ struct iree_hal_amd_gpu_profile_t {
   iree_hal_profile_capture_filter_t filter;
   // Retained counter sampling, or NULL when the session has none.
   iree_hal_counter_profile_t* counters;
+  // Execution traces; empty when the session has none.
+  iree_hal_amd_gpu_profile_traces_t traces;
+  // Retained metadata of the recording in the delivered trace, or NULL for a
+  // direct dispatch. Belongs to the holder of the trace's result range.
+  iree_hal_amd_gpu_profile_commands_t* traced_commands;
   // Stable directory for the device's bounded native coordinates. Only actual
   // participants allocate rings; ordinary devices allocate no profiling state.
   iree_hal_amd_gpu_profile_stream_t* streams[256];
@@ -433,6 +439,7 @@ static void iree_hal_amd_gpu_profile_free(iree_hal_amd_gpu_profile_t* profile) {
     }
   }
   iree_slim_mutex_deinitialize(&profile->streams_mutex);
+  iree_hal_amd_gpu_profile_commands_release(profile->traced_commands);
   if (profile->counters) {
     // Recordings can still retain the sampling object, but not the clocks.
     iree_hal_counter_profile_end(profile->counters);
@@ -514,6 +521,20 @@ static iree_status_t iree_hal_amd_gpu_profile_write_executable(
   return status;
 }
 
+// Writes the command buffer behind a recording's dispatches once per session.
+static iree_status_t iree_hal_amd_gpu_profile_write_command_buffer(
+    iree_hal_amd_gpu_profile_t* profile,
+    iree_hal_amd_gpu_profile_commands_t* commands) {
+  if (commands->emitted_session == profile->metadata.session_id) {
+    return iree_ok_status();
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_profile_write(
+      profile, IREE_HAL_PROFILE_CONTENT_TYPE_COMMAND_BUFFERS, UINT32_MAX,
+      iree_make_const_byte_span(&commands->record, sizeof(commands->record))));
+  commands->emitted_session = profile->metadata.session_id;
+  return iree_ok_status();
+}
+
 static iree_status_t iree_hal_amd_gpu_profile_flush_dispatches(
     iree_hal_amd_gpu_profile_t* profile, uint32_t ordinal,
     iree_hal_amd_gpu_profile_stream_t* stream) {
@@ -533,15 +554,9 @@ static iree_status_t iree_hal_amd_gpu_profile_flush_dispatches(
              ->metadata[(snapshot.read_position + i) & stream->dispatches.mask];
     status = iree_hal_amd_gpu_profile_write_executable(profile,
                                                        metadata->executable);
-    if (iree_status_is_ok(status) && metadata->commands &&
-        metadata->commands->emitted_session != profile->metadata.session_id) {
-      status = iree_hal_amd_gpu_profile_write(
-          profile, IREE_HAL_PROFILE_CONTENT_TYPE_COMMAND_BUFFERS, UINT32_MAX,
-          iree_make_const_byte_span(&metadata->commands->record,
-                                    sizeof(metadata->commands->record)));
-      if (iree_status_is_ok(status)) {
-        metadata->commands->emitted_session = profile->metadata.session_id;
-      }
+    if (iree_status_is_ok(status) && metadata->commands) {
+      status = iree_hal_amd_gpu_profile_write_command_buffer(
+          profile, metadata->commands);
     }
   }
   if (iree_status_is_ok(status) &&
@@ -579,6 +594,32 @@ static iree_status_t iree_hal_amd_gpu_profile_flush_dispatches(
     iree_slim_mutex_unlock(&stream->mutex);
   }
   return status;
+}
+
+// Writes the traces collected so far. |ready| was read before the dispatches
+// were written, so a direct dispatch that a trace names is in the profile.
+static iree_status_t iree_hal_amd_gpu_profile_flush_traces(
+    iree_hal_amd_gpu_profile_t* profile, bool ready) {
+  iree_hal_amd_gpu_profile_commands_t* commands =
+      ready ? profile->traced_commands : NULL;
+  if (commands) {
+    // The trace holds instructions of every dispatch in the recording, also of
+    // those that the filter kept out of the dispatch stream.
+    for (uint32_t i = 0; i < commands->count; ++i) {
+      IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_profile_write_executable(
+          profile, commands->dispatches[i].dispatch.executable));
+    }
+    IREE_RETURN_IF_ERROR(
+        iree_hal_amd_gpu_profile_write_command_buffer(profile, commands));
+  }
+  IREE_RETURN_IF_ERROR(iree_hal_trace_profile_flush(
+      profile->traces.profile, profile->sink, &profile->metadata, ready));
+  if (ready) {
+    profile->traced_commands = NULL;
+    iree_hal_amd_gpu_profile_commands_release(commands);
+    iree_hal_trace_profile_recycle(profile->traces.profile);
+  }
+  return iree_ok_status();
 }
 
 static void iree_hal_amd_gpu_profile_stream_initialize(
@@ -644,6 +685,7 @@ iree_status_t iree_hal_amd_gpu_profile_begin(
     const iree_hal_device_profiling_options_t* options,
     iree_hal_profile_session_id_t session_id, uint32_t queue_count,
     uint64_t timestamp_frequency_hz, iree_hal_counter_profile_t* counters,
+    const iree_hal_amd_gpu_profile_traces_t* traces,
     iree_allocator_t host_allocator, iree_hal_amd_gpu_profile_t** out_profile) {
   *out_profile = NULL;
   iree_hal_device_profiling_data_families_t families = options->data_families;
@@ -659,7 +701,8 @@ iree_status_t iree_hal_amd_gpu_profile_begin(
       IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS |
       IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
       IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA |
-      (counters ? IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES : 0);
+      (counters ? IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES : 0) |
+      (traces ? IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES : 0);
   if (families & ~supported) {
     return iree_make_status(
         IREE_STATUS_UNIMPLEMENTED,
@@ -719,6 +762,9 @@ iree_status_t iree_hal_amd_gpu_profile_begin(
   if (families & IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES) {
     profile->counters = counters;
     iree_hal_counter_profile_retain(counters);
+  }
+  if (families & IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES) {
+    profile->traces = *traces;
   }
   profile->filter = options->capture_filter;
   profile->filter.executable_function_pattern = iree_string_view_empty();
@@ -810,6 +856,9 @@ iree_status_t iree_hal_amd_gpu_profile_flush(
   const uint64_t counter_position =
       profile->counters ? iree_hal_counter_profile_position(profile->counters)
                         : 0;
+  const bool trace_ready =
+      profile->traces.profile &&
+      iree_hal_trace_profile_is_ready(profile->traces.profile);
 
   // Metadata precedes every referring event. Commit successful queue records
   // separately so a failed device record can retry without repeating them.
@@ -882,6 +931,9 @@ iree_status_t iree_hal_amd_gpu_profile_flush(
     status = iree_hal_counter_profile_flush(
         profile->counters, profile->sink, &profile->metadata, counter_position);
   }
+  if (iree_status_is_ok(status) && profile->traces.profile) {
+    status = iree_hal_amd_gpu_profile_flush_traces(profile, trace_ready);
+  }
   return status;
 }
 
@@ -931,6 +983,9 @@ void iree_hal_amd_gpu_profile_operation_record(
     return;
   }
   operation->recorded = true;
+  if (!ready) {
+    iree_hal_amd_gpu_profile_operation_cancel(profile, operation);
+  }
   iree_hal_profile_queue_event_t* event = &operation->event;
   event->ready_host_time_ns = ready ? iree_time_now() : 0;
   event->barrier_count = native_wait_count;
@@ -973,6 +1028,11 @@ iree_hal_counter_profile_t* iree_hal_amd_gpu_profile_counters(
   return profile ? profile->counters : NULL;
 }
 
+const iree_hal_amd_gpu_profile_traces_t* iree_hal_amd_gpu_profile_traces(
+    const iree_hal_amd_gpu_profile_t* profile) {
+  return profile && profile->traces.profile ? &profile->traces : NULL;
+}
+
 bool iree_hal_amd_gpu_profile_captures_commands(
     const iree_hal_amd_gpu_profile_t* profile, uint32_t queue_ordinal,
     uint64_t command_buffer_id) {
@@ -1005,6 +1065,58 @@ bool iree_hal_amd_gpu_profile_captures_dispatch(
             IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_EXECUTABLE_FUNCTION_PATTERN) ||
           iree_string_view_match_pattern(function_name,
                                          filter->executable_function_pattern));
+}
+
+// Evaluates the filter for one recorded dispatch.
+static bool iree_hal_amd_gpu_profile_captures_recorded(
+    const iree_hal_amd_gpu_profile_t* profile, uint32_t queue_ordinal,
+    const iree_hal_amd_gpu_profile_dispatch_t* dispatch) {
+  if (!profile->filter.flags) {
+    return true;
+  }
+  const iree_string_view_t name =
+      (profile->filter.flags &
+       IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_EXECUTABLE_FUNCTION_PATTERN)
+          ? dispatch->executable
+                ->function_names[dispatch->event.function_ordinal]
+          : iree_string_view_empty();
+  return iree_hal_amd_gpu_profile_captures_dispatch(
+      profile, queue_ordinal, dispatch->event.command_buffer_id,
+      dispatch->event.command_index, name);
+}
+
+bool iree_hal_amd_gpu_profile_claim_trace(
+    iree_hal_amd_gpu_profile_t* profile,
+    iree_hal_profile_collection_reasons_t conflict,
+    iree_hal_amd_gpu_profile_operation_t* operation) {
+  // The caller has already matched a direct dispatch.
+  bool selected = operation->completion.count != 0;
+  if (operation->commands) {
+    selected = false;
+    for (uint32_t i = 0; i < operation->commands->count && !selected; ++i) {
+      selected = iree_hal_amd_gpu_profile_captures_recorded(
+          profile, operation->event.queue_ordinal,
+          &operation->commands->dispatches[i].dispatch);
+    }
+  }
+  if (!selected) {
+    return false;
+  }
+  if (conflict) {
+    iree_hal_trace_profile_skip(profile->traces.profile, conflict);
+    return false;
+  }
+  operation->traced = iree_hal_trace_profile_claim(profile->traces.profile);
+  return operation->traced;
+}
+
+void iree_hal_amd_gpu_profile_operation_cancel(
+    iree_hal_amd_gpu_profile_t* profile,
+    iree_hal_amd_gpu_profile_operation_t* operation) {
+  if (operation && operation->traced) {
+    operation->traced = false;
+    iree_hal_trace_profile_cancel(profile->traces.profile);
+  }
 }
 
 static_assert(IREE_HAL_PROFILE_COLLECTION_REASON_BUSY <= UINT16_MAX,
@@ -1085,6 +1197,44 @@ static void iree_hal_amd_gpu_profile_complete_capture(
           result_length));
 }
 
+// Hands the trace of a retired operation to the flush. |event| is the record of
+// a direct dispatch, or NULL if the stream had no room for it.
+static void iree_hal_amd_gpu_profile_complete_trace(
+    iree_hal_amd_gpu_profile_t* profile,
+    const iree_hal_amd_gpu_profile_operation_t* operation,
+    const iree_hal_profile_dispatch_event_t* event) {
+  iree_hal_trace_profile_t* traces = profile->traces.profile;
+  iree_hal_profile_executable_trace_record_t trace =
+      iree_hal_profile_executable_trace_record_default();
+  trace.submission_id = operation->event.submission_id;
+  trace.queue_ordinal = operation->event.queue_ordinal;
+  trace.stream_id = operation->event.stream_id;
+  if (operation->commands) {
+    trace.command_buffer_id = operation->event.command_buffer_id;
+  } else if (event) {
+    trace.executable_id = event->executable_id;
+    trace.function_ordinal = event->function_ordinal;
+    if (profile->families & IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS) {
+      trace.flags |= IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_DISPATCH_EVENT;
+      trace.dispatch_event_id = event->event_id;
+    }
+  } else {
+    // Without the executable's metadata nobody could decode the trace.
+    iree_hal_trace_profile_lose(traces,
+                                IREE_HAL_PROFILE_COLLECTION_REASON_CAPACITY);
+    return;
+  }
+  iree_hal_amd_gpu_profile_commands_retain(operation->commands);
+  profile->traced_commands = operation->commands;
+  if (!iree_hal_trace_profile_deliver(
+          traces, &trace, iree_const_cast_byte_span(profile->traces.result))) {
+    profile->traced_commands = NULL;
+    iree_hal_amd_gpu_profile_commands_release(operation->commands);
+    iree_hal_trace_profile_lose(
+        traces, IREE_HAL_PROFILE_COLLECTION_REASON_INVALID_RESULT);
+  }
+}
+
 void iree_hal_amd_gpu_profile_operation_complete(
     iree_hal_amd_gpu_profile_t* profile,
     const iree_hal_amd_gpu_profile_operation_t* operation,
@@ -1096,6 +1246,7 @@ void iree_hal_amd_gpu_profile_operation_complete(
       profile->streams[operation->event.queue_ordinal];
   // Only completed native owners reach this boundary. Each retained record
   // copies its sample before invocation storage can return to the producer.
+  const iree_hal_profile_dispatch_event_t* last_event = NULL;
   iree_slim_mutex_lock(&stream->mutex);
   for (uint32_t i = 0; i < completion->count; ++i) {
     const iree_hal_amd_gpu_profile_command_t* command =
@@ -1109,19 +1260,10 @@ void iree_hal_amd_gpu_profile_operation_complete(
         command ? command->interval : (iree_hal_amd_gpu_profile_interval_t){0};
     // Direct dispatch selection precedes sample reservation. Recorded commands
     // retain one native sample layout and select during this existing walk.
-    if (operation->commands && profile->filter.flags) {
-      const iree_string_view_t name =
-          (profile->filter.flags &
-           IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_EXECUTABLE_FUNCTION_PATTERN)
-              ? dispatch->executable
-                    ->function_names[dispatch->event.function_ordinal]
-              : iree_string_view_empty();
-      if (!iree_hal_amd_gpu_profile_captures_dispatch(
-              profile, operation->event.queue_ordinal,
-              dispatch->event.command_buffer_id, dispatch->event.command_index,
-              name)) {
-        continue;
-      }
+    if (operation->commands &&
+        !iree_hal_amd_gpu_profile_captures_recorded(
+            profile, operation->event.queue_ordinal, dispatch)) {
+      continue;
     }
     uint64_t position = 0, event_id = 0;
     if (!iree_hal_profile_event_ring_try_append(&stream->dispatches, &position,
@@ -1134,6 +1276,7 @@ void iree_hal_amd_gpu_profile_operation_complete(
     }
     iree_hal_profile_dispatch_event_t* event =
         iree_hal_profile_event_ring_record_at(&stream->dispatches, position);
+    last_event = event;
     *event = dispatch->event;
     event->event_id = event_id;
     event->submission_id = operation->event.submission_id;
@@ -1158,6 +1301,9 @@ void iree_hal_amd_gpu_profile_operation_complete(
       iree_hal_amd_gpu_profile_complete_capture(profile, operation, interval,
                                                 event);
     }
+  }
+  if (operation->traced) {
+    iree_hal_amd_gpu_profile_complete_trace(profile, operation, last_event);
   }
   iree_slim_mutex_unlock(&stream->mutex);
 }

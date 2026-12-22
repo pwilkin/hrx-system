@@ -112,6 +112,8 @@ typedef struct iree_hal_amd_gpu_pm4_command_program_t {
   iree_hal_amd_gpu_profile_commands_t* profile;
   // Counter intervals for profiling sessions. Requires |profile|.
   iree_hal_amd_gpu_pm4_sampling_t sampling;
+  // The application recorded a trace interval of its own.
+  bool has_trace_interval;
 } iree_hal_amd_gpu_pm4_command_program_t;
 
 // Retains/releases sealed native program state independently of the recording

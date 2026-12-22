@@ -1114,9 +1114,9 @@ TEST_P(MembershipTest, ProfileEndJoinsFinalRecordBeforeNativeShutdown) {
       .sink = iree::hal::cts::TestProfileSinkAsBase(&sink),
   };
   iree_hal_amd_gpu_profile_t* profile = nullptr;
-  IREE_ASSERT_OK(
-      iree_hal_amd_gpu_profile_begin(&options, 1, 1, 0, /*counters=*/nullptr,
-                                     iree_allocator_system(), &profile));
+  IREE_ASSERT_OK(iree_hal_amd_gpu_profile_begin(
+      &options, 1, 1, 0, /*counters=*/nullptr, /*traces=*/nullptr,
+      iree_allocator_system(), &profile));
   std::binary_semaphore ending{0};
   profile_ = [&](Queue* source, iree_hal_amd_gpu_profile_t* requested) {
     EXPECT_FALSE(source->closed.load());

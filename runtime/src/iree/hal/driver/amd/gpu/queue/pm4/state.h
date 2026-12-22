@@ -121,6 +121,10 @@ struct iree_hal_amd_gpu_pm4_queue_t {
   iree_hal_amd_gpu_profile_t* profile;
   // Packets of the session's counter sampling, or NULL. Owned by |profile|.
   const iree_hal_amd_gpu_pm4_capture_program_t* sampling;
+  // Packets of the session's execution traces, or NULL. Owned by |profile|.
+  const iree_hal_amd_gpu_pm4_capture_program_t* tracing;
+  // Device address of the session's one trace result.
+  uint64_t trace_address;
   // Persistent native boundary submission borrowed by host calls.
   iree_hal_amd_gpu_host_call_executor_t host_executor;
   // Persistent services borrowed by file transfers.
@@ -276,6 +280,15 @@ static inline uint64_t iree_hal_amd_gpu_pm4_sample_length(
     const iree_hal_amd_gpu_profile_operation_t* operation) {
   return iree_hal_amd_gpu_profile_storage_length(
       operation, queue->sampling ? queue->sampling->result_length : 0);
+}
+
+// Returns the packets that bracket |operation| with the session's trace, or
+// NULL if it does not hold the claim. |operation| may be NULL.
+static inline const iree_hal_amd_gpu_pm4_capture_program_t*
+iree_hal_amd_gpu_pm4_operation_tracing(
+    const iree_hal_amd_gpu_pm4_queue_t* queue,
+    const iree_hal_amd_gpu_profile_operation_t* operation) {
+  return operation && operation->traced ? queue->tracing : NULL;
 }
 
 // Rejects an unpublished capture and releases its final host ownership.

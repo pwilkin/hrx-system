@@ -763,6 +763,7 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_begin_capture(
   }
   buffer->capture.address_offset = target.offset;
   buffer->capture.program = program;
+  buffer->program->has_trace_interval |= program->is_trace;
   return iree_hal_amd_gpu_pm4_command_capture_boundary(buffer, &program->begin);
 }
 
@@ -818,7 +819,7 @@ iree_hal_amd_gpu_pm4_command_select_sampling(
           program->operation_count, function_name)) {
     return NULL;
   }
-  if (buffer->capture.program) {
+  if (buffer->capture.program && !buffer->capture.program->is_trace) {
     *out_omission = IREE_HAL_PROFILE_COLLECTION_REASON_APPLICATION_CAPTURE;
     return NULL;
   }

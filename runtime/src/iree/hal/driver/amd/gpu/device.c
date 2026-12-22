@@ -51,6 +51,7 @@
 #include "iree/hal/utils/counter_profile.h"
 #include "iree/hal/utils/device_spec_builder.h"
 #include "iree/hal/utils/file_registry.h"
+#include "iree/hal/utils/trace_profile.h"
 
 static const iree_hal_amd_gpu_queue_lifecycle_t
     iree_hal_amd_gpu_pm4_queue_lifecycle = {
@@ -201,6 +202,13 @@ typedef struct iree_hal_amd_gpu_device_t {
   iree_hal_amd_gpu_capture_service_t capture;
   // Optional profiling session, owned until externally serialized idle end.
   iree_hal_amd_gpu_profile_t* profile;
+  // Execution traces of |profile|, empty without any.
+  struct {
+    // Capture set and use of the result range.
+    iree_hal_amd_gpu_profile_traces_t state;
+    // Backing of the result range.
+    iree_hal_amd_fabric_memory_t memory;
+  } traces;
   // Retained placement-local process infrastructure, independent of the pool.
   iree_async_proactor_pool_entry_t* proactor_entry;
   // Final public release closes queue admission before joining completion.
@@ -668,6 +676,27 @@ static bool iree_hal_amd_gpu_device_is_idle(iree_hal_amd_gpu_device_t* device) {
   return true;
 }
 
+// Frees the storage of a session's traces after the session ended.
+static void iree_hal_amd_gpu_device_release_traces(
+    iree_hal_amd_gpu_device_t* device) {
+  iree_hal_trace_profile_free(device->traces.state.profile);
+  iree_hal_amd_fabric_memory_deinitialize(device->context->api,
+                                          device->context->event_sink,
+                                          &device->traces.memory);
+  device->traces.state = (iree_hal_amd_gpu_profile_traces_t){0};
+}
+
+// Releases the traces of a session whose queues ran. A failed device can still
+// write its last trace, so the storage then stays until native cleanup proves
+// that the hardware stopped. No later session can begin on such a device.
+static void iree_hal_amd_gpu_device_retire_traces(
+    iree_hal_amd_gpu_device_t* device) {
+  if (amdf_status_is_ok(iree_hal_amd_gpu_completion_query_status(
+          device->membership.completion))) {
+    iree_hal_amd_gpu_device_release_traces(device);
+  }
+}
+
 // Native callbacks can still make a final queue/source access after returning
 // their result. Join those borrowers before freeing publication or queue state;
 // final context/event teardown stays on this original cold owner.
@@ -741,6 +770,7 @@ static bool iree_hal_amd_gpu_device_release_children(
       &device->memory.mappings);
   iree_status_t profile_status = iree_hal_amd_gpu_profile_end(device->profile);
   device->profile = NULL;
+  iree_hal_amd_gpu_device_release_traces(device);
   if (!iree_status_is_ok(profile_status)) {
     iree_hal_amd_gpu_context_report_status(
         device->context, (iree_hal_device_t*)device, profile_status);
@@ -1858,6 +1888,32 @@ static iree_status_t iree_hal_amd_gpu_device_import_file(
       device->host_allocator, out_file);
 }
 
+// Prepares the capture set and result range of a session with traces. Failure
+// can leave partial state for iree_hal_amd_gpu_device_release_traces.
+static iree_status_t iree_hal_amd_gpu_device_prepare_traces(
+    iree_hal_amd_gpu_device_t* device,
+    const iree_hal_device_profiling_options_t* options) {
+  iree_hal_amd_gpu_profile_traces_t* state = &device->traces.state;
+  const iree_hal_trace_profile_params_t params = {
+      .options = options,
+      .queue_family = &device->family.base,
+      .physical_device_ordinal = 0,
+      // A thread trace records every wave on the traced SIMD.
+      .attribution = IREE_HAL_PROFILE_COLLECTION_ATTRIBUTION_DEVICE,
+      .detects_contention = true,
+  };
+  IREE_RETURN_IF_ERROR(iree_hal_trace_profile_create(
+      &params, device->host_allocator, &state->profile));
+  const iree_hal_capture_set_info_t* info = iree_hal_capture_set_info(
+      iree_hal_trace_profile_capture_set(state->profile));
+  IREE_RETURN_IF_ERROR(iree_hal_amd_gpu_backing_allocate(
+      device->context, &device->memory.control, info->result_length,
+      info->result_alignment, &device->traces.memory, &state->address));
+  state->result = iree_make_byte_span(device->traces.memory.contents.data,
+                                      (iree_host_size_t)info->result_length);
+  return iree_ok_status();
+}
+
 static iree_status_t iree_hal_amd_gpu_device_profiling_begin(
     iree_hal_device_t* base, const iree_hal_device_profiling_options_t* options,
     iree_hal_profile_session_id_t session_id) {
@@ -1866,6 +1922,9 @@ static iree_status_t iree_hal_amd_gpu_device_profiling_begin(
     return iree_make_status(IREE_STATUS_FAILED_PRECONDITION,
                             "GPU profiling session is already active");
   }
+  IREE_RETURN_IF_ERROR(IREE_HAL_AMD_STATUS_FROM_AMDF(
+      iree_hal_amd_gpu_completion_query_status(device->membership.completion),
+      "GPU profiling after device failure"));
   if (device->command_type == AMDF_QUEUE_COMMAND_TYPE_GPU_AQL &&
       (options->data_families &
        IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS)) {
@@ -1905,12 +1964,23 @@ static iree_status_t iree_hal_amd_gpu_device_profiling_begin(
     IREE_RETURN_IF_ERROR(iree_hal_counter_profile_create(
         &params, device->host_allocator, &counters));
   }
+  const bool has_traces =
+      iree_hal_device_profiling_options_requests_executable_traces(options);
+  iree_status_t status =
+      has_traces ? iree_hal_amd_gpu_device_prepare_traces(device, options)
+                 : iree_ok_status();
   iree_hal_amd_gpu_profile_t* profile = NULL;
-  iree_status_t status = iree_hal_amd_gpu_profile_begin(
-      options, session_id, device->queue_count, clock.frequency_hz, counters,
-      device->host_allocator, &profile);
+  if (iree_status_is_ok(status)) {
+    status = iree_hal_amd_gpu_profile_begin(
+        options, session_id, device->queue_count, clock.frequency_hz, counters,
+        has_traces ? &device->traces.state : NULL, device->host_allocator,
+        &profile);
+  }
   iree_hal_counter_profile_release(counters);
-  IREE_RETURN_IF_ERROR(status);
+  if (!iree_status_is_ok(status)) {
+    iree_hal_amd_gpu_device_release_traces(device);
+    return status;
+  }
   status = iree_hal_amd_gpu_queue_membership_set_profile(&device->membership,
                                                          profile);
   if (iree_status_is_ok(status)) {
@@ -1919,6 +1989,7 @@ static iree_status_t iree_hal_amd_gpu_device_profiling_begin(
   } else {
     // Membership has already cleared all queue borrows after a failed begin.
     status = iree_status_join(status, iree_hal_amd_gpu_profile_end(profile));
+    iree_hal_amd_gpu_device_retire_traces(device);
   }
   return status;
 }
@@ -1937,7 +2008,9 @@ static iree_status_t iree_hal_amd_gpu_device_profiling_end(
       iree_hal_amd_gpu_queue_membership_set_profile(&device->membership, NULL);
   device->profile = NULL;
   device->memory.mappings.profile = NULL;
-  return iree_status_join(status, iree_hal_amd_gpu_profile_end(profile));
+  status = iree_status_join(status, iree_hal_amd_gpu_profile_end(profile));
+  iree_hal_amd_gpu_device_retire_traces(device);
+  return status;
 }
 
 static const iree_hal_device_vtable_t iree_hal_amd_gpu_device_vtable = {

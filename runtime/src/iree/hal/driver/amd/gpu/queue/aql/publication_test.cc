@@ -186,8 +186,8 @@ class AqlPublicationTest
         .sink = iree::hal::cts::TestProfileSinkAsBase(&sink_),
     };
     IREE_CHECK_OK(iree_hal_amd_gpu_profile_begin(
-        &options, 1, 2, 1000000, /*counters=*/nullptr, iree_allocator_system(),
-        &queue_.profile));
+        &options, 1, 2, 1000000, /*counters=*/nullptr, /*traces=*/nullptr,
+        iree_allocator_system(), &queue_.profile));
     iree_hal_amd_gpu_profile_operation_t operation;
     iree_hal_amd_gpu_profile_operation_initialize(
         queue_.profile, 0, IREE_HAL_PROFILE_QUEUE_EVENT_TYPE_DISPATCH, 0, 0, 1,

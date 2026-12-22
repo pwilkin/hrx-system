@@ -132,6 +132,16 @@ struct TestProfileSink {
   // Samples copied from COUNTER_SAMPLES chunks.
   std::vector<CounterSample> counter_samples;
 
+  struct Trace {
+    // Attribution and format of the trace.
+    iree_hal_profile_executable_trace_record_t record;
+    // Trace bytes of one partition.
+    std::vector<uint8_t> bytes;
+  };
+
+  // Trace partitions copied from EXECUTABLE_TRACES chunks.
+  std::vector<Trace> traces;
+
   // Accounts copied from COLLECTIONS chunks, without their messages. A later
   // record replaces an earlier one of the same family.
   std::vector<iree_hal_profile_collection_record_t> collections;

@@ -651,6 +651,8 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
       iree_hal_amd_gpu_pm4_submission_profile(submission);
   const uint64_t sample_length =
       profile ? iree_hal_amd_gpu_pm4_sample_length(queue, profile) : 0;
+  const iree_hal_amd_gpu_pm4_capture_program_t* tracing =
+      iree_hal_amd_gpu_pm4_operation_tracing(queue, profile);
   uint64_t sample_offset = 0, sample_end = 0;
   if (sample_length) {
     const iree_hal_amd_gpu_byte_reservation_t sample =
@@ -717,11 +719,13 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
       &queue->producer.scratch, command->scratch_wave_byte_length,
       queue->kernel != NULL);
   const uint32_t prefix_words =
-      submission->entry.native_wait_count * 7 + scratch_words + program_words;
+      submission->entry.native_wait_count * 7 + scratch_words + program_words +
+      iree_hal_amd_gpu_pm4_sampling_word_count(tracing);
   const bool native_signal =
       iree_hal_amd_gpu_pm4_needs_native_signal(submission->signals);
-  const bool release_to_host = sample_length || (command->inline_program &&
-                                                 command->writes_private_data);
+  const bool release_to_host =
+      sample_length || tracing ||
+      (command->inline_program && command->writes_private_data);
   const iree_hal_amd_gpu_pm4_barrier_t after = {
       .release_cache_control =
           command->release_cache_control |
@@ -814,6 +818,10 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
       reservation.words, NULL, submission->wait_count, submission->waits);
   words = iree_hal_amd_gpu_pm4_scratch_emit(words, &queue->producer.scratch,
                                             scratch_words);
+  if (tracing) {
+    words = iree_hal_amd_gpu_pm4_capture_sequence_emit(
+        &tracing->begin, queue->trace_address, words);
+  }
   if (command->inline_program) {
     words = iree_hal_amd_gpu_pm4_emit_acquire(words,
                                               queue->options.barriers.acquire);
@@ -825,6 +833,10 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_execute(
         program, instance, command->entry, &queue->options.barriers,
         arguments->address + offset, values_address, (void*)upload, update,
         prepared_words, root_padding, words);
+  }
+  if (tracing) {
+    words = iree_hal_amd_gpu_pm4_capture_sequence_emit(
+        &tracing->end, queue->trace_address, words);
   }
   return iree_hal_amd_gpu_pm4_publish_commit(
       queue, submission, position, &reservation, body_words, entry_words,
@@ -866,6 +878,8 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
                           : 0;
   const iree_hal_amd_gpu_pm4_capture_program_t* sampling =
       sample_length && profile->sampled_count ? queue->sampling : NULL;
+  const iree_hal_amd_gpu_pm4_capture_program_t* tracing =
+      dispatch ? iree_hal_amd_gpu_pm4_operation_tracing(queue, profile) : NULL;
   uint64_t sample_offset = 0, sample_end = 0;
   if (sample_length) {
     const iree_hal_amd_gpu_byte_reservation_t sample =
@@ -922,7 +936,7 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
   // The helper-to-kernel dependency can leave hidden counts or dispatch
   // packet geometry dirty in L2. Write them back before retirement lets the
   // host overwrite those slots, even when it never reads the old contents.
-  if (sample_length || prepare_words) {
+  if (sample_length || tracing || prepare_words) {
     after.release_cache_control |= queue->options.barriers.release;
   }
   const uint32_t launch_words =
@@ -970,6 +984,7 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
                    : 0) +
       (cooperative && indirect_parameters ? 6 : 0) + (sample_length ? 16 : 0) +
       iree_hal_amd_gpu_pm4_sampling_word_count(sampling) +
+      iree_hal_amd_gpu_pm4_sampling_word_count(tracing) +
       iree_hal_amd_gpu_pm4_barrier_word_count(grid_source) +
       iree_hal_amd_gpu_pm4_barrier_word_count(before) +
       iree_hal_amd_gpu_pm4_barrier_tail_word_count(after) +
@@ -1121,6 +1136,10 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
         sampling
             ? sample_address + iree_hal_amd_gpu_profile_captures_offset(profile)
             : 0;
+    if (tracing) {
+      words = iree_hal_amd_gpu_pm4_capture_sequence_emit(
+          &tracing->begin, queue->trace_address, words);
+    }
     if (sampling) {
       words = iree_hal_amd_gpu_pm4_capture_sequence_emit(
           &sampling->begin, capture_address, words);
@@ -1158,6 +1177,10 @@ iree_hal_amd_gpu_pm4_publication_result_t iree_hal_amd_gpu_pm4_publish_dispatch(
     if (sampling) {
       words = iree_hal_amd_gpu_pm4_capture_sequence_emit(
           &sampling->end, capture_address, words);
+    }
+    if (tracing) {
+      words = iree_hal_amd_gpu_pm4_capture_sequence_emit(
+          &tracing->end, queue->trace_address, words);
     }
   }
   return iree_hal_amd_gpu_pm4_publish_commit(

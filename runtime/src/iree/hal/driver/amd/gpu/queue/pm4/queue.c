@@ -228,12 +228,18 @@ static uint32_t iree_hal_amd_gpu_pm4_variable_word_budget(
          (IREE_HAL_AMD_GPU_PM4_DISPATCH_MAX_WORDS + 96);
 }
 
-// Returns the counter sequence words a direct dispatch adds to its publication.
-static uint32_t iree_hal_amd_gpu_pm4_operation_sampling_words(
+// Returns the capture sequence words |operation| adds to its publication. A
+// trace always brackets the operation there. The counter sequences of a direct
+// dispatch do too, while those of a recording live outside the ring.
+static uint32_t iree_hal_amd_gpu_pm4_operation_capture_words(
     const iree_hal_amd_gpu_pm4_queue_t* queue,
     const iree_hal_amd_gpu_profile_operation_t* operation) {
   return iree_hal_amd_gpu_pm4_sampling_word_count(
-      operation && operation->sampled_count ? queue->sampling : NULL);
+             iree_hal_amd_gpu_pm4_operation_tracing(queue, operation)) +
+         iree_hal_amd_gpu_pm4_sampling_word_count(
+             operation && operation->sampled_count && !operation->commands
+                 ? queue->sampling
+                 : NULL);
 }
 
 // Plans the counter results of an operation that executes |count| intervals,
@@ -252,6 +258,29 @@ static void iree_hal_amd_gpu_pm4_prepare_captures(
     omission = IREE_HAL_PROFILE_COLLECTION_REASON_LIMIT;
   }
   operation->capture_omission = (uint16_t)omission;
+}
+
+// Claims the session's trace for an operation whose other captures are planned.
+// |conflict| gives a reason against it known to the caller. Consumes a trace of
+// the session, so call it once per accepted operation.
+static void iree_hal_amd_gpu_pm4_prepare_trace(
+    iree_hal_amd_gpu_pm4_queue_t* queue,
+    iree_hal_profile_collection_reasons_t conflict,
+    iree_hal_amd_gpu_profile_operation_t* operation) {
+  if (!queue->tracing) {
+    return;
+  }
+  if (iree_hal_amd_gpu_pm4_operation_capture_words(queue, operation) +
+          iree_hal_amd_gpu_pm4_sampling_word_count(queue->tracing) >
+      iree_hal_amd_gpu_pm4_variable_word_budget(queue)) {
+    conflict |= IREE_HAL_PROFILE_COLLECTION_REASON_CAPACITY;
+  }
+  if (iree_hal_amd_gpu_profile_claim_trace(queue->profile, conflict,
+                                           operation)) {
+    iree_hal_amd_gpu_pm4_capture_result_reset(
+        queue->tracing,
+        iree_hal_amd_gpu_profile_traces(queue->profile)->result.data);
+  }
 }
 
 static iree_status_t iree_hal_amd_gpu_pm4_configure_profile(
@@ -289,6 +318,13 @@ static iree_status_t iree_hal_amd_gpu_pm4_configure_profile(
         queue->context, queue->host_allocator, queue->samples);
     queue->samples = NULL;
   }
+  const iree_hal_amd_gpu_profile_traces_t* traces =
+      iree_hal_amd_gpu_profile_traces(profile);
+  queue->tracing =
+      traces ? iree_hal_amd_gpu_capture_set_program(
+                   iree_hal_trace_profile_capture_set(traces->profile))
+             : NULL;
+  queue->trace_address = traces ? traces->address : 0;
   queue->profile = profile;
   queue->sampling = sampling;
   queue->file_executor.profile = profile;
@@ -638,13 +674,12 @@ static iree_status_t iree_hal_amd_gpu_pm4_admit(
                                              out_kind);
   }
   // Large fan-in joins use completed host timelines, leaving command capacity
-  // independent of the semaphore list. Recorded counter sequences live outside
-  // the ring; those of a direct dispatch share it with the waits.
-  uint32_t wait_word_budget = iree_hal_amd_gpu_pm4_variable_word_budget(queue);
-  if (submission->entry.kind == IREE_HAL_AMD_GPU_PM4_ENTRY_DISPATCH) {
-    wait_word_budget -= iree_hal_amd_gpu_pm4_operation_sampling_words(
-        queue, iree_hal_amd_gpu_pm4_submission_profile(submission));
-  }
+  // independent of the semaphore list. Capture sequences in the ring share it
+  // with the waits.
+  const uint32_t wait_word_budget =
+      iree_hal_amd_gpu_pm4_variable_word_budget(queue) -
+      iree_hal_amd_gpu_pm4_operation_capture_words(
+          queue, iree_hal_amd_gpu_pm4_submission_profile(submission));
   const bool native_eligible =
       submission->wait_count <= wait_word_budget / 7 &&
       !(submission->entry.kind == IREE_HAL_AMD_GPU_PM4_ENTRY_TRANSFER &&
@@ -1670,7 +1705,7 @@ static iree_status_t iree_hal_amd_gpu_pm4_submit_dispatch(
       }
       const uint32_t wait_word_budget =
           iree_hal_amd_gpu_pm4_variable_word_budget(queue) -
-          iree_hal_amd_gpu_pm4_operation_sampling_words(queue, profile);
+          iree_hal_amd_gpu_pm4_operation_capture_words(queue, profile);
       uint32_t native_wait_count = 0;
       iree_host_size_t wait_index = 0;
       iree_hal_amd_gpu_pm4_wait_kind_t kind;
@@ -1823,6 +1858,7 @@ static iree_status_t iree_hal_amd_gpu_pm4_queue_dispatch(
               ? IREE_HAL_PROFILE_COLLECTION_REASON_CAPACITY
               : 0,
           operation);
+      iree_hal_amd_gpu_pm4_prepare_trace(queue, 0, operation);
     }
   }
   const iree_hal_amd_gpu_pm4_dispatch_request_t request = {
@@ -1834,8 +1870,12 @@ static iree_status_t iree_hal_amd_gpu_pm4_queue_dispatch(
       .bindings = bindings,
       .flags = flags,
   };
-  return iree_hal_amd_gpu_pm4_submit_dispatch(queue, waits, signals, &request,
-                                              barriers, operation);
+  iree_status_t status = iree_hal_amd_gpu_pm4_submit_dispatch(
+      queue, waits, signals, &request, barriers, operation);
+  if (!iree_status_is_ok(status)) {
+    iree_hal_amd_gpu_profile_operation_cancel(queue->profile, operation);
+  }
+  return status;
 }
 
 //===----------------------------------------------------------------------===//
@@ -2216,6 +2256,12 @@ static iree_status_t iree_hal_amd_gpu_pm4_queue_execute(
                   (recorded->signature != queue->sampling->signature ||
                    recorded->result_length != queue->sampling->result_length)
               ? IREE_HAL_PROFILE_COLLECTION_REASON_RECORDING
+              : 0,
+          operation);
+      iree_hal_amd_gpu_pm4_prepare_trace(
+          queue,
+          submission->execute.program->has_trace_interval
+              ? IREE_HAL_PROFILE_COLLECTION_REASON_APPLICATION_CAPTURE
               : 0,
           operation);
     }

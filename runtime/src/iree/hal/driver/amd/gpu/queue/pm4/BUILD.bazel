@@ -554,6 +554,7 @@ iree_runtime_cc_library(
         "//runtime/src/iree/hal/driver/amd/gpu/queue/pm4/kmq:storage",
         "//runtime/src/iree/hal/utils:counter_profile",
         "//runtime/src/iree/hal/utils:host_wait",
+        "//runtime/src/iree/hal/utils:trace_profile",
     ],
 )
 
