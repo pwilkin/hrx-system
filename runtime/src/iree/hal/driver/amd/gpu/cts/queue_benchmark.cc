@@ -36,6 +36,19 @@ enum class Barriers { kDefault, kExplicitEmpty };
 enum class Timing { kSubmit, kCompletion, kSampledSubmit };
 enum class Capture { kNone, kMetadata, kActive };
 enum class Completion { kBarrier, kSubmission };
+// Observation of one recorded batch, from none to one result per dispatch.
+enum class Observation {
+  kNone,
+  // Retained dispatch metadata without an active session.
+  kMetadata,
+  kQueueEvents,
+  kDispatchEvents,
+  // One counter interval around each dispatch in a session.
+  kEngineSamples,
+  kProcessorSamples,
+  // One counter interval of the application around the batch.
+  kProcessorInterval,
+};
 enum class AtomicOperation { kWait, kStore, kAdd };
 
 // KFD's process VM belongs to this fabric throughout the benchmark process.
@@ -523,6 +536,138 @@ class NativeQueue {
       iree_hal_command_buffer_release(recording);
     }
     return status;
+  }
+
+  // Records |count| dispatches of |group_count| workgroups each. |capture_set|
+  // may be NULL; otherwise one interval covers all of them.
+  iree_status_t RecordObserved(uint32_t count, uint32_t group_count,
+                               bool dependent,
+                               iree_hal_command_buffer_mode_t mode,
+                               iree_hal_capture_set_t* capture_set,
+                               iree_hal_buffer_t* capture_target,
+                               iree_hal_command_buffer_t** out_recording) {
+    *out_recording = nullptr;
+    const auto& lane = lanes_[0];
+    iree_hal_command_buffer_t* recording = nullptr;
+    IREE_RETURN_IF_ERROR(iree_hal_command_buffer_create(
+        iree_hal_queue_family(queue_), mode, IREE_HAL_COMMAND_CATEGORY_DISPATCH,
+        0, &recording));
+    auto config = iree_hal_make_static_dispatch_config(group_count, 1, 1);
+    config.workgroup_size[0] = 32;
+    config.workgroup_size[1] = config.workgroup_size[2] = 1;
+    const iree_hal_memory_barrier_t memory = {
+        .source_scope = IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE,
+        .target_scope = IREE_HAL_ACCESS_SCOPE_DISPATCH_READ |
+                        IREE_HAL_ACCESS_SCOPE_DISPATCH_WRITE,
+    };
+    const iree_hal_barrier_t dependency = {
+        .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+        .target_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+        .memory_barrier_count = 1,
+        .memory_barriers = &memory,
+    };
+    const iree_hal_barrier_t release = {
+        .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+        .target_stage_mask = IREE_HAL_EXECUTION_STAGE_COMMAND_RETIRE,
+        .flags = IREE_HAL_BARRIER_FLAG_RELEASE_SYSTEM_SCOPE,
+    };
+    const auto reference = iree_hal_make_buffer_ref(lane.output, 0, 4);
+    const uint32_t value = 1;
+    iree_status_t status = iree_hal_command_buffer_begin(recording);
+    if (iree_status_is_ok(status) && capture_set) {
+      status = iree_hal_command_buffer_begin_capture(
+          recording, capture_set,
+          iree_hal_make_buffer_ref(capture_target, 0,
+                                   iree_hal_buffer_byte_length(capture_target)),
+          0);
+    }
+    for (uint32_t i = 0; i < count && iree_status_is_ok(status); ++i) {
+      if (i && dependent) {
+        status = iree_hal_command_buffer_barrier(recording, &dependency);
+      }
+      if (iree_status_is_ok(status)) {
+        status = iree_hal_command_buffer_dispatch(
+            recording, lane.executable, lane.function, config,
+            iree_make_const_byte_span(&value, sizeof(value)), {1, &reference},
+            IREE_HAL_DISPATCH_FLAG_NONE);
+      }
+    }
+    if (iree_status_is_ok(status) && capture_set) {
+      status = iree_hal_command_buffer_end_capture(recording);
+    }
+    if (iree_status_is_ok(status)) {
+      status = iree_hal_command_buffer_barrier(recording, &release);
+    }
+    if (iree_status_is_ok(status)) {
+      status = iree_hal_command_buffer_end(recording);
+    }
+    if (iree_status_is_ok(status)) {
+      *out_recording = recording;
+    } else {
+      iree_hal_command_buffer_release(recording);
+    }
+    return status;
+  }
+
+  // Creates a set with the counter of |metric|.
+  iree_status_t CreateCaptureSet(iree_hal_capture_metric_t metric,
+                                 iree_hal_capture_set_flags_t flags,
+                                 iree_hal_capture_set_t** out_capture_set) {
+    const auto* family = iree_hal_queue_family(queue_);
+    iree_hal_capture_counter_info_t infos[64];
+    iree_host_size_t info_count = 0;
+    IREE_RETURN_IF_ERROR(iree_hal_capture_query_counters(
+        family, IREE_ARRAYSIZE(infos), infos, &info_count));
+    for (iree_host_size_t i = 0; i < info_count; ++i) {
+      if (infos[i].metric == metric) {
+        const iree_hal_capture_set_params_t params = {
+            .flags = flags,
+            .counter_count = 1,
+            .counter_ids = &infos[i].id,
+        };
+        return iree_hal_capture_set_create(family, &params, out_capture_set);
+      }
+    }
+    return iree_make_status(IREE_STATUS_NOT_FOUND,
+                            "device has no counter of the metric");
+  }
+
+  iree_status_t AllocateCaptureResult(iree_hal_capture_set_t* capture_set,
+                                      iree_hal_buffer_t** out_buffer) {
+    const auto* info = iree_hal_capture_set_info(capture_set);
+    return iree_hal_pool_allocate_buffer(
+        pool_,
+        iree_hal_make_pool_reservation_request(info->result_length,
+                                               info->result_alignment),
+        iree_infinite_timeout(), out_buffer);
+  }
+
+  iree_status_t BeginObservation(Observation observation,
+                                 uint64_t sample_count) {
+    IREE_RETURN_IF_ERROR(iree_hal_profile_statistics_sink_create(
+        iree_allocator_system(), &capture_));
+    iree_hal_device_profiling_options_t options = {};
+    options.sink = iree_hal_profile_statistics_sink_base(capture_);
+    options.data_families =
+        observation == Observation::kQueueEvents
+            ? IREE_HAL_DEVICE_PROFILING_DATA_QUEUE_EVENTS
+            : IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
+                  IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_METADATA;
+    const iree_string_view_t name = observation == Observation::kEngineSamples
+                                        ? IREE_SV("subgroups")
+                                        : IREE_SV("vector-instructions");
+    const iree_hal_profile_counter_set_selection_t selection = {
+        .counter_name_count = 1,
+        .counter_names = &name,
+    };
+    if (observation == Observation::kEngineSamples ||
+        observation == Observation::kProcessorSamples) {
+      options.data_families |= IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
+      options.counter_set_count = 1;
+      options.counter_sets = &selection;
+      options.counter_samples.max_sample_count = sample_count;
+    }
+    return iree_hal_device_profiling_begin(device_, &options);
   }
 
   iree_status_t BeginCapture() {
@@ -1532,6 +1677,99 @@ static void BM_Execute(
     IREE_CHECK_OK(queue.EndCapture());
   }
 }
+
+// Cost of observing one recorded batch. Every row runs the same dispatches and
+// waits actively for their completion; the difference to the None row of equal
+// arguments is the cost of the observation. Export through the sink is outside
+// the timed interval and reported per dispatch in flush_ns.
+//
+// Arguments: dispatches per batch, workgroups per dispatch, whether every
+// dispatch depends on its predecessor, and whether the clocks are fixed.
+// Sessions with counters always fix them, so compare those with fixed rows.
+static void BM_Observe(benchmark::State& state, Observation observation) {
+  NativeQueue queue(AMDF_QUEUE_COMMAND_TYPE_GPU_PM4, false);
+  if (!queue.Initialize(state)) {
+    return;
+  }
+  const uint32_t count = state.range(0);
+  const uint32_t group_count = state.range(1);
+  const bool dependent = state.range(2) != 0;
+  constexpr uint32_t kWarmupCount = 8;
+  iree_hal_capture_set_t* clocks = nullptr;
+  if (state.range(3)) {
+    IREE_CHECK_OK(queue.CreateCaptureSet(
+        IREE_HAL_CAPTURE_METRIC_SUBGROUPS,
+        IREE_HAL_CAPTURE_SET_FLAG_STABLE_CLOCKS, &clocks));
+  }
+  const bool session = observation == Observation::kQueueEvents ||
+                       observation == Observation::kDispatchEvents ||
+                       observation == Observation::kEngineSamples ||
+                       observation == Observation::kProcessorSamples;
+  if (session) {
+    // Counter sampling selects dispatches while they are recorded.
+    IREE_CHECK_OK(queue.BeginObservation(
+        observation, (state.max_iterations + kWarmupCount) * count));
+  }
+  iree_hal_capture_set_t* interval = nullptr;
+  iree_hal_buffer_t* result = nullptr;
+  if (observation == Observation::kProcessorInterval) {
+    IREE_CHECK_OK(queue.CreateCaptureSet(
+        IREE_HAL_CAPTURE_METRIC_VECTOR_INSTRUCTIONS, 0, &interval));
+    IREE_CHECK_OK(queue.AllocateCaptureResult(interval, &result));
+  }
+  iree_hal_command_buffer_t* recording = nullptr;
+  IREE_CHECK_OK(queue.RecordObserved(
+      count, group_count, dependent,
+      session || observation == Observation::kMetadata
+          ? IREE_HAL_COMMAND_BUFFER_MODE_RETAIN_PROFILE_METADATA
+          : 0,
+      interval, result, &recording));
+  for (uint32_t i = 0; i < kWarmupCount; ++i) {
+    IREE_CHECK_OK(queue.Execute(recording, BindingMode::kDirect));
+    IREE_CHECK_OK(queue.Wait(0, IREE_ASYNC_WAIT_FLAG_ACTIVE));
+    IREE_CHECK_OK(queue.CheckOutput(0));
+  }
+  if (session) {
+    IREE_CHECK_OK(queue.FlushCapture());
+  }
+  iree_duration_t flush_duration = 0;
+  for (auto _ : state) {
+    IREE_CHECK_OK(queue.Execute(recording, BindingMode::kDirect));
+    IREE_CHECK_OK(queue.Wait(0, IREE_ASYNC_WAIT_FLAG_ACTIVE));
+    if (session) {
+      state.PauseTiming();
+      const iree_time_t begin = iree_time_now();
+      IREE_CHECK_OK(queue.FlushCapture());
+      flush_duration += iree_time_now() - begin;
+      state.ResumeTiming();
+    }
+  }
+  IREE_CHECK_OK(queue.CheckOutput(0));
+  state.SetItemsProcessed(state.iterations() * count);
+  state.counters["flush_ns"] =
+      static_cast<double>(flush_duration) / (state.iterations() * count);
+  iree_hal_command_buffer_release(recording);
+  iree_hal_buffer_release(result);
+  iree_hal_capture_set_release(interval);
+  if (session) {
+    IREE_CHECK_OK(queue.EndCapture());
+  }
+  iree_hal_capture_set_release(clocks);
+}
+#define OBSERVE_CASE(observation)                                         \
+  BENCHMARK_CAPTURE(BM_Observe, observation, Observation::k##observation) \
+      ->ArgNames({"dispatches", "groups", "dependent", "fixed_clocks"})   \
+      ->ArgsProduct({{1, 64}, {1, 4096}, {0, 1}, {0, 1}})                 \
+      ->Iterations(200)                                                   \
+      ->UseRealTime()
+OBSERVE_CASE(None);
+OBSERVE_CASE(Metadata);
+OBSERVE_CASE(QueueEvents);
+OBSERVE_CASE(DispatchEvents);
+OBSERVE_CASE(EngineSamples);
+OBSERVE_CASE(ProcessorSamples);
+OBSERVE_CASE(ProcessorInterval);
+#undef OBSERVE_CASE
 
 // Paired phase-boundary observations preserve the same kernel, allocation,
 // binding table, and terminal notification. The second argument toggles only
