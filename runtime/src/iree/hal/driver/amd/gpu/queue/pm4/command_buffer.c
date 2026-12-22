@@ -1387,12 +1387,14 @@ static iree_status_t iree_hal_amd_gpu_pm4_command_dispatch(
   // its waves run. Indirect grid preparation can itself read shader results.
   // Keep it and the packets of a counter interval behind the original
   // dependency.
+  const iree_hal_amd_gpu_pm4_barrier_t dependency =
+      iree_hal_amd_gpu_pm4_command_take_barrier(buffer);
+  // The folded barrier comes before the dispatch's own index, which filters
+  // compare.
   iree_hal_amd_gpu_profile_interval_t interval = {0};
   const iree_hal_amd_gpu_pm4_capture_program_t* sampling =
       iree_hal_amd_gpu_pm4_command_select_sampling(
           buffer, function->base.metadata->reflection_name, &interval.omission);
-  const iree_hal_amd_gpu_pm4_barrier_t dependency =
-      iree_hal_amd_gpu_pm4_command_take_barrier(buffer);
   const uint32_t join_words =
       !indirect_parameters && !sampling &&
               iree_hal_amd_gpu_pm4_barrier_is_local_compute(&buffer->profile,

@@ -53,8 +53,10 @@ class CounterSamplingTest : public CtsTestBase<> {
 
   // Begins a session with the default counters, or skips the test when the
   // device samples none.
-  void BeginSession(uint64_t max_sample_count = 0) {
+  void BeginSession(uint64_t max_sample_count = 0,
+                    iree_hal_profile_capture_filter_t filter = {}) {
     iree_hal_device_profiling_options_t options = {};
+    options.capture_filter = filter;
     options.data_families = IREE_HAL_DEVICE_PROFILING_DATA_DISPATCH_EVENTS |
                             IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
     options.sink = TestProfileSinkAsBase(&sink_);
@@ -398,6 +400,41 @@ TEST_P(CounterSamplingTest, RecordingsCrossSessionBoundaries) {
   EXPECT_EQ(1u, collection.skipped_count);
   ASSERT_NO_FATAL_FAILURE(Execute(during));
   ASSERT_NO_FATAL_FAILURE(ExpectOutput(256));
+}
+
+// The filter names the same operation as the dispatch's own event, also behind
+// a barrier that the implementation folds into the dispatch.
+TEST_P(CounterSamplingTest, FilterSelectsTheCommandBehindABarrier) {
+  iree_hal_profile_capture_filter_t filter = {};
+  filter.flags = IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_COMMAND_INDEX;
+  filter.command_index = 2;
+  ASSERT_NO_FATAL_FAILURE(BeginSession(/*max_sample_count=*/0, filter));
+  if (IsSkipped()) {
+    return;
+  }
+  Ref<iree_hal_command_buffer_t> command_buffer;
+  ASSERT_NO_FATAL_FAILURE(
+      Begin(IREE_HAL_COMMAND_BUFFER_MODE_DEFAULT, command_buffer.out()));
+  const iree_hal_barrier_t barrier = {
+      .source_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+      .target_stage_mask = IREE_HAL_EXECUTION_STAGE_DISPATCH,
+  };
+  ASSERT_NO_FATAL_FAILURE(Dispatch(command_buffer, 64));
+  IREE_ASSERT_OK(iree_hal_command_buffer_barrier(command_buffer, &barrier));
+  ASSERT_NO_FATAL_FAILURE(Dispatch(command_buffer, 256));
+  IREE_ASSERT_OK(iree_hal_command_buffer_barrier(command_buffer, &barrier));
+  ASSERT_NO_FATAL_FAILURE(Dispatch(command_buffer, 32));
+  ASSERT_NO_FATAL_FAILURE(End(command_buffer));
+  sink_.expected_dispatch_flags =
+      IREE_HAL_PROFILE_DISPATCH_EVENT_FLAG_COMMAND_BUFFER;
+  sink_.expected_dispatch_command_indices = {2};
+  ASSERT_NO_FATAL_FAILURE(Execute(command_buffer));
+  ASSERT_NO_FATAL_FAILURE(ExpectOutput(256));
+  ASSERT_NO_FATAL_FAILURE(EndSession());
+  ASSERT_NO_FATAL_FAILURE(ExpectSamples({256}));
+  const auto& collection = sink_.collections.back();
+  EXPECT_EQ(IREE_HAL_PROFILE_COLLECTION_STATE_COMPLETE, collection.state);
+  EXPECT_EQ(1u, collection.selected_count);
 }
 
 CTS_REGISTER_EXECUTABLE_COMMAND_BUFFER_TEST_SUITE(CounterSamplingTest);
