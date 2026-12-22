@@ -1932,6 +1932,17 @@ enum iree_hal_profile_executable_trace_flag_bits_t {
   // |command_buffer_id| and |command_index| reference a command-buffer
   // operation in the same profile session.
   IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_COMMAND_OPERATION = 1u << 1,
+
+  // The trace storage filled. Later execution is missing.
+  IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_TRUNCATED = 1u << 2,
+
+  // The hardware reported an error or did not finish. The trace bytes can be
+  // damaged or end early.
+  IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_INCOMPLETE = 1u << 3,
+
+  // Another user of the tracing hardware overlapped the operation. The trace
+  // may include its work or lose events to its programming.
+  IREE_HAL_PROFILE_EXECUTABLE_TRACE_FLAG_CONTENDED = 1u << 4,
 };
 
 // Raw executable trace format.
@@ -1948,7 +1959,13 @@ enum iree_hal_profile_executable_trace_format_e {
 // Trace chunks are intentionally one artifact per chunk because instruction
 // traces may be large. Consumers join the artifact back to dispatch events,
 // command-buffer operations, executable metadata, and queue metadata using the
-// ids embedded here and in the chunk metadata.
+// ids embedded here and in the chunk metadata. Partitions captured together
+// share |trace_id|.
+//
+// A trace of a whole command-buffer execution names the command buffer but
+// neither a command index nor an executable. The TRUNCATED chunk flag marks a
+// trace that misses events, and the chunk's dropped record count is the number
+// of events the hardware reported as dropped.
 typedef struct iree_hal_profile_executable_trace_record_t {
   // Size of this record in bytes, excluding trailing trace bytes.
   uint32_t record_length;

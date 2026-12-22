@@ -134,6 +134,20 @@ IREE_API_EXPORT iree_status_t iree_hal_device_profiling_options_clone(
     }
   }
 
+  const iree_string_pair_list_t source_selections =
+      source_options->executable_traces.selections;
+  if (source_selections.count && !source_selections.pairs) {
+    return iree_make_status(
+        IREE_STATUS_INVALID_ARGUMENT,
+        "executable trace selections require a pairs array");
+  }
+  for (iree_host_size_t i = 0; i < source_selections.count; ++i) {
+    IREE_RETURN_IF_ERROR(iree_hal_device_profiling_options_add_string_storage(
+        source_selections.pairs[i].key.size, &string_storage_length));
+    IREE_RETURN_IF_ERROR(iree_hal_device_profiling_options_add_string_storage(
+        source_selections.pairs[i].value.size, &string_storage_length));
+  }
+
   if (source_options->omission_count && !source_options->omissions) {
     return iree_make_status(IREE_STATUS_INVALID_ARGUMENT,
                             "profiling omissions require an omissions array");
@@ -145,6 +159,7 @@ IREE_API_EXPORT iree_status_t iree_hal_device_profiling_options_clone(
 
   iree_host_size_t counter_sets_offset = 0;
   iree_host_size_t counter_names_offset = 0;
+  iree_host_size_t selections_offset = 0;
   iree_host_size_t omissions_offset = 0;
   iree_host_size_t string_storage_offset = 0;
   iree_host_size_t total_size = 0;
@@ -155,6 +170,8 @@ IREE_API_EXPORT iree_status_t iree_hal_device_profiling_options_clone(
                         &counter_sets_offset),
       IREE_STRUCT_FIELD(counter_name_total_count, iree_string_view_t,
                         &counter_names_offset),
+      IREE_STRUCT_FIELD(source_selections.count, iree_string_pair_t,
+                        &selections_offset),
       IREE_STRUCT_FIELD(source_options->omission_count,
                         iree_hal_profile_omission_t, &omissions_offset),
       IREE_STRUCT_FIELD(string_storage_length, char, &string_storage_offset)));
@@ -208,6 +225,20 @@ IREE_API_EXPORT iree_status_t iree_hal_device_profiling_options_clone(
     cloned_options.counter_sets = counter_sets;
   } else {
     cloned_options.counter_sets = NULL;
+  }
+
+  cloned_options.executable_traces.selections =
+      (iree_string_pair_list_t){source_selections.count, NULL};
+  if (source_selections.count) {
+    iree_string_pair_t* selections =
+        (iree_string_pair_t*)((uint8_t*)storage + selections_offset);
+    for (iree_host_size_t i = 0; i < source_selections.count; ++i) {
+      selections[i].key = iree_hal_device_profiling_options_clone_string_view(
+          source_selections.pairs[i].key, &string_storage);
+      selections[i].value = iree_hal_device_profiling_options_clone_string_view(
+          source_selections.pairs[i].value, &string_storage);
+    }
+    cloned_options.executable_traces.selections.pairs = selections;
   }
 
   cloned_options.omissions = NULL;

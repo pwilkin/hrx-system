@@ -655,6 +655,15 @@ TEST(DeviceProfilingOptionsTest, CloneOwnsBorrowedStringsAndArrays) {
   source_options.counter_sets = &counter_set;
   source_options.counter_samples.max_sample_count = 12;
 
+  std::string selection_name = "lane";
+  std::string selection_value = "3";
+  const iree_string_pair_t selection = iree_make_string_pair(
+      iree_make_string_view(selection_name.data(), selection_name.size()),
+      iree_make_string_view(selection_value.data(), selection_value.size()));
+  source_options.executable_traces.max_trace_count = 2;
+  source_options.executable_traces.partition_length = 4096;
+  source_options.executable_traces.selections = {1, &selection};
+
   std::string omission_message = "no traces";
   iree_hal_profile_omission_t omission = {};
   omission.data_family = IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES;
@@ -675,6 +684,8 @@ TEST(DeviceProfilingOptionsTest, CloneOwnsBorrowedStringsAndArrays) {
   counter_name0.assign("changed0");
   counter_name1.assign("changed1");
   omission_message.assign("changed!!");
+  selection_name.assign("size");
+  selection_value.assign("4");
 
   EXPECT_EQ(cloned_options.flags,
             IREE_HAL_DEVICE_PROFILING_FLAG_LIGHTWEIGHT_STATISTICS);
@@ -690,6 +701,16 @@ TEST(DeviceProfilingOptionsTest, CloneOwnsBorrowedStringsAndArrays) {
   EXPECT_TRUE(iree_string_view_equal(
       cloned_options.counter_sets[0].counter_names[1], IREE_SV("counter1")));
   EXPECT_EQ(12u, cloned_options.counter_samples.max_sample_count);
+  EXPECT_EQ(2u, cloned_options.executable_traces.max_trace_count);
+  EXPECT_EQ(4096u, cloned_options.executable_traces.partition_length);
+  ASSERT_EQ(1u, cloned_options.executable_traces.selections.count);
+  ASSERT_NE(&selection, cloned_options.executable_traces.selections.pairs);
+  EXPECT_TRUE(iree_string_view_equal(
+      cloned_options.executable_traces.selections.pairs[0].key,
+      IREE_SV("lane")));
+  EXPECT_TRUE(iree_string_view_equal(
+      cloned_options.executable_traces.selections.pairs[0].value,
+      IREE_SV("3")));
   ASSERT_EQ(1u, cloned_options.omission_count);
   ASSERT_NE(source_options.omissions, cloned_options.omissions);
   EXPECT_EQ(IREE_HAL_DEVICE_PROFILING_DATA_EXECUTABLE_TRACES,

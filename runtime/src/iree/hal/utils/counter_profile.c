@@ -11,6 +11,7 @@
 
 #include "iree/base/internal/math.h"
 #include "iree/base/threading/mutex.h"
+#include "iree/hal/utils/profile_collection.h"
 #include "iree/hal/utils/profile_event_ring.h"
 
 // Samples a session keeps unless the options ask for another limit.
@@ -31,20 +32,6 @@ typedef struct iree_hal_counter_profile_counter_t {
   iree_string_view_t name;
 } iree_hal_counter_profile_counter_t;
 
-// Everything known about the retired dispatches that matched the request.
-typedef struct iree_hal_counter_profile_outcome_t {
-  // Union of the reasons given to skip and lose.
-  iree_hal_profile_collection_reasons_t reasons;
-  // Dispatches whose sample was kept.
-  uint64_t delivered_count;
-  // Dispatches that ran unmeasured.
-  uint64_t skipped_count;
-  // Dispatches whose measurement was discarded.
-  uint64_t lost_count;
-  // Kept samples that another user of the counters may have affected.
-  uint64_t contended_count;
-} iree_hal_counter_profile_outcome_t;
-
 struct iree_hal_counter_profile_t {
   // Shared by the session and the recordings made during it.
   iree_atomic_ref_count_t ref_count;
@@ -59,10 +46,9 @@ struct iree_hal_counter_profile_t {
   // Immutable predicates with the queue predicate removed. The pattern lives in
   // trailing storage.
   iree_hal_profile_capture_filter_t filter;
-  // Collection facts fixed at creation; counts and state are left zero.
-  iree_hal_profile_collection_record_t collection;
-  // Explanation following the collection record, in trailing storage.
-  iree_string_view_t message;
+  // Collection record with its message in trailing storage. Apart from the
+  // immutable record it is used only by flush.
+  iree_hal_profile_collection_t collection;
   // Name of the counter set, in trailing storage.
   iree_string_view_t set_name;
   // Selected counters in set order, in trailing storage.
@@ -71,17 +57,13 @@ struct iree_hal_counter_profile_t {
   iree_host_size_t counter_count;
   // Whether the sink accepted the counter descriptions. Used only by flush.
   bool described;
-  // Whether the sink accepted |emitted_outcome|. Used only by flush.
-  bool outcome_emitted;
-  // Last outcome accepted by the sink. Used only by flush.
-  iree_hal_counter_profile_outcome_t emitted_outcome;
 
   // Guards the fields below. Never held across a sink call.
   iree_slim_mutex_t mutex;
   // Samples the session may still measure.
   uint64_t remaining_count;
   // Dispatches accounted so far.
-  iree_hal_counter_profile_outcome_t outcome;
+  iree_hal_profile_collection_outcome_t outcome;
   // Kept samples: a sample record followed by its values.
   iree_hal_profile_event_ring_t samples;
 };
@@ -352,7 +334,11 @@ static iree_status_t iree_hal_counter_profile_allocate(
 
   char* strings = (char*)profile + strings_offset;
   profile->set_name = iree_hal_counter_profile_copy_string(set_name, &strings);
-  profile->message = iree_hal_counter_profile_copy_string(message, &strings);
+  iree_hal_profile_collection_initialize(
+      IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES,
+      params->physical_device_ordinal, limit,
+      iree_hal_counter_profile_copy_string(message, &strings),
+      &profile->collection);
   profile->filter = options->capture_filter;
   profile->filter.flags &= ~IREE_HAL_PROFILE_CAPTURE_FILTER_FLAG_QUEUE_ORDINAL;
   profile->filter.executable_function_pattern =
@@ -363,14 +349,9 @@ static iree_status_t iree_hal_counter_profile_allocate(
   profile->counter_count = counter_count;
   memcpy(profile->counters, counters, counter_count * sizeof(*counters));
 
-  iree_hal_profile_collection_record_t* collection = &profile->collection;
-  *collection = iree_hal_profile_collection_record_default();
-  collection->record_length += (uint32_t)message.size;
-  collection->message_length = (uint32_t)message.size;
-  collection->data_family = IREE_HAL_DEVICE_PROFILING_DATA_COUNTER_SAMPLES;
+  iree_hal_profile_collection_record_t* collection =
+      &profile->collection.record;
   collection->counter_set_id = IREE_HAL_COUNTER_PROFILE_SET_ID;
-  collection->physical_device_ordinal = params->physical_device_ordinal;
-  collection->operation_limit = limit;
   collection->attribution = IREE_HAL_PROFILE_COLLECTION_ATTRIBUTION_OPERATION;
   if (clock_set) {
     collection->flags |= IREE_HAL_PROFILE_COLLECTION_FLAG_STABLE_CLOCKS;
@@ -436,21 +417,15 @@ iree_status_t iree_hal_counter_profile_create(
   // session. A second set holds the clocks and is released when the session
   // ends.
   iree_hal_capture_set_t* clock_set = NULL;
-  char message[256] = {0};
-  iree_host_size_t message_length = 0;
+  iree_string_builder_t message;
+  iree_string_builder_initialize(host_allocator, &message);
   if (iree_status_is_ok(status)) {
     iree_status_t clock_status = iree_hal_counter_profile_create_set(
         params->queue_family, IREE_HAL_CAPTURE_SET_FLAG_STABLE_CLOCKS,
         counter_count, counters, host_allocator, &clock_set);
     if (!iree_status_is_ok(clock_status)) {
-      const iree_string_view_t reason = iree_status_message(clock_status);
-      const int length = iree_snprintf(
-          message, sizeof(message), "clocks were not held stable: %s; %.*s",
-          iree_status_code_string(iree_status_code(clock_status)),
-          (int)iree_min(reason.size, sizeof(message)), reason.data);
-      message_length =
-          iree_min((iree_host_size_t)iree_max(length, 0), sizeof(message) - 1);
-      iree_status_free(clock_status);
+      status = iree_hal_profile_collection_append_clock_failure(clock_status,
+                                                                &message);
     }
   }
   if (iree_status_is_ok(status)) {
@@ -458,9 +433,10 @@ iree_status_t iree_hal_counter_profile_create(
         params,
         selection && selection->name.size ? selection->name
                                           : IREE_SV("counters"),
-        iree_make_string_view(message, message_length), counter_count, counters,
+        iree_string_builder_view(&message), counter_count, counters,
         capture_set, clock_set, host_allocator, out_profile);
   }
+  iree_string_builder_deinitialize(&message);
   if (!iree_status_is_ok(status)) {
     iree_hal_capture_set_release(clock_set);
     iree_hal_capture_set_release(capture_set);
@@ -494,7 +470,7 @@ iree_hal_capture_set_t* iree_hal_counter_profile_capture_set(
 
 uint64_t iree_hal_counter_profile_limit(
     const iree_hal_counter_profile_t* profile) {
-  return profile->collection.operation_limit;
+  return profile->collection.record.operation_limit;
 }
 
 bool iree_hal_counter_profile_selects(const iree_hal_counter_profile_t* profile,
@@ -528,7 +504,7 @@ void iree_hal_counter_profile_deliver(
     iree_const_byte_span_t result) {
   const iree_host_size_t value_count =
       iree_hal_capture_set_info(profile->capture_set)->value_count;
-  iree_hal_counter_profile_outcome_t* outcome = &profile->outcome;
+  iree_hal_profile_collection_outcome_t* outcome = &profile->outcome;
   iree_slim_mutex_lock(&profile->mutex);
   iree_hal_profile_event_ring_t* samples = &profile->samples;
   if (!iree_hal_profile_event_ring_available_capacity(samples)) {
@@ -744,44 +720,6 @@ static iree_status_t iree_hal_counter_profile_flush_samples(
   return iree_ok_status();
 }
 
-// Writes the collection record unless the sink already has the same one.
-static iree_status_t iree_hal_counter_profile_flush_outcome(
-    iree_hal_counter_profile_t* profile, iree_hal_profile_sink_t* sink,
-    const iree_hal_profile_chunk_metadata_t* metadata) {
-  iree_slim_mutex_lock(&profile->mutex);
-  const iree_hal_counter_profile_outcome_t outcome = profile->outcome;
-  iree_slim_mutex_unlock(&profile->mutex);
-  const iree_hal_counter_profile_outcome_t* emitted = &profile->emitted_outcome;
-  if (profile->outcome_emitted && outcome.reasons == emitted->reasons &&
-      outcome.delivered_count == emitted->delivered_count &&
-      outcome.skipped_count == emitted->skipped_count &&
-      outcome.lost_count == emitted->lost_count &&
-      outcome.contended_count == emitted->contended_count) {
-    return iree_ok_status();
-  }
-  iree_hal_profile_collection_record_t record = profile->collection;
-  record.state = outcome.skipped_count || outcome.lost_count
-                     ? IREE_HAL_PROFILE_COLLECTION_STATE_PARTIAL
-                     : IREE_HAL_PROFILE_COLLECTION_STATE_COMPLETE;
-  record.reasons = outcome.reasons;
-  record.selected_count =
-      outcome.delivered_count + outcome.skipped_count + outcome.lost_count;
-  record.delivered_count = outcome.delivered_count;
-  record.skipped_count = outcome.skipped_count;
-  record.lost_count = outcome.lost_count;
-  record.contended_count = outcome.contended_count;
-  const iree_const_byte_span_t spans[] = {
-      iree_make_const_byte_span(&record, sizeof(record)),
-      iree_make_const_byte_span(profile->message.data, profile->message.size),
-  };
-  IREE_RETURN_IF_ERROR(iree_hal_counter_profile_write(
-      sink, metadata, IREE_HAL_PROFILE_CONTENT_TYPE_COLLECTIONS,
-      profile->message.size ? 2 : 1, spans));
-  profile->emitted_outcome = outcome;
-  profile->outcome_emitted = true;
-  return iree_ok_status();
-}
-
 iree_status_t iree_hal_counter_profile_flush(
     iree_hal_counter_profile_t* profile, iree_hal_profile_sink_t* sink,
     const iree_hal_profile_chunk_metadata_t* metadata, uint64_t end_position) {
@@ -792,7 +730,11 @@ iree_status_t iree_hal_counter_profile_flush(
   }
   IREE_RETURN_IF_ERROR(iree_hal_counter_profile_flush_samples(
       profile, sink, metadata, end_position));
-  return iree_hal_counter_profile_flush_outcome(profile, sink, metadata);
+  iree_slim_mutex_lock(&profile->mutex);
+  const iree_hal_profile_collection_outcome_t outcome = profile->outcome;
+  iree_slim_mutex_unlock(&profile->mutex);
+  return iree_hal_profile_collection_flush(&profile->collection, &outcome, sink,
+                                           metadata);
 }
 
 void iree_hal_counter_profile_end(iree_hal_counter_profile_t* profile) {

@@ -243,6 +243,24 @@ typedef struct iree_hal_profile_counter_sample_options_t {
   uint64_t max_sample_count;
 } iree_hal_profile_counter_sample_options_t;
 
+// Bounds and selection of executable traces. A zero-initialized value selects
+// the producer's defaults.
+//
+// A trace covers one selected operation: a direct dispatch, or one execution of
+// a command buffer that contains a selected dispatch. Producers hold one trace
+// at a time, from the start of the operation until a flush has written it.
+// Selected operations that run meanwhile are reported as skipped.
+typedef struct iree_hal_profile_trace_options_t {
+  // Most operations to trace in the session, or 0 for the producer's default.
+  uint64_t max_trace_count;
+  // Bytes of trace storage for each hardware partition, or 0 for the producer's
+  // default. A longer trace stops when its partition is full.
+  iree_device_size_t partition_length;
+  // Borrowed implementation-specific choices as names and values, such as the
+  // compute unit to trace. An unknown name fails the session.
+  iree_string_pair_list_t selections;
+} iree_hal_profile_trace_options_t;
+
 // A data family the caller wanted and gave up on for one device.
 typedef struct iree_hal_profile_omission_t {
   // One iree_hal_device_profiling_data_family_bits_t bit that is absent from
@@ -291,6 +309,10 @@ typedef struct iree_hal_device_profiling_options_t {
 
   // Bounds used when requesting counter samples; ignored otherwise.
   iree_hal_profile_counter_sample_options_t counter_samples;
+
+  // Bounds and selection used when requesting executable traces; ignored
+  // otherwise.
+  iree_hal_profile_trace_options_t executable_traces;
 
   // Number of entries in |omissions|.
   iree_host_size_t omission_count;

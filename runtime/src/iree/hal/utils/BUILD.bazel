@@ -19,6 +19,7 @@ iree_runtime_cc_library(
     srcs = ["counter_profile.c"],
     hdrs = ["counter_profile.h"],
     deps = [
+        ":profile_collection",
         ":profile_event_ring",
         "//runtime/src/iree/base",
         "//runtime/src/iree/base/internal",
@@ -285,6 +286,16 @@ iree_runtime_cc_library(
 )
 
 iree_runtime_cc_library(
+    name = "profile_collection",
+    srcs = ["profile_collection.c"],
+    hdrs = ["profile_collection.h"],
+    deps = [
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+    ],
+)
+
+iree_runtime_cc_library(
     name = "profile_event_ring",
     srcs = ["profile_event_ring.c"],
     hdrs = ["profile_event_ring.h"],
@@ -378,6 +389,30 @@ iree_runtime_cc_test(
     srcs = ["resource_set_test.cc"],
     deps = [
         ":resource_set",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/hal",
+        "//runtime/src/iree/testing:gtest",
+        "//runtime/src/iree/testing:gtest_main",
+    ],
+)
+
+iree_runtime_cc_library(
+    name = "trace_profile",
+    srcs = ["trace_profile.c"],
+    hdrs = ["trace_profile.h"],
+    deps = [
+        ":profile_collection",
+        "//runtime/src/iree/base",
+        "//runtime/src/iree/base/threading",
+        "//runtime/src/iree/hal",
+    ],
+)
+
+iree_runtime_cc_test(
+    name = "trace_profile_test",
+    srcs = ["trace_profile_test.cc"],
+    deps = [
+        ":trace_profile",
         "//runtime/src/iree/base",
         "//runtime/src/iree/hal",
         "//runtime/src/iree/testing:gtest",
